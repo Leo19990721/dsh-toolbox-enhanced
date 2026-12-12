@@ -46,6 +46,7 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
   const { default: Original } = await import(new URL(upstream.exports['.'], upstreamRoot));
   const enhanced = await import('../host.js');
   const ctx = new Context(), states = [];
+  ctx.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
   const work = await mkdtemp(join(tmpdir(), 'dsh-toolbox-host-test-'));
   const wsA = join(work, 'ws-a');
   const wsB = join(work, 'ws-b');
@@ -92,11 +93,18 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
       { id: 'timeout-fixture', name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: raw },
       { id: 'ordinary-fixture', name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: { serverName: 'fixture-ordinary', transport: 'stdio', command: 'fixture-never-executed' } },
     ]);
-    await mount(SystemPrompt);
-    await mount(SessionProjection);
+    if (SessionProjection.inject?.includes('sessionData')) {
+      await mount((await import('@deepseek-ai/dsh-session-data-persisted')).default);
+      await mount(SessionProjection);
+      await mount(SystemPrompt);
+    } else {
+      await mount(SystemPrompt);
+      await mount(SessionProjection);
+    }
     await mount(SandboxPolicy, { mode: 'danger-full-access', workspaceRoot: work });
     await mount(Tools);
-    await mount(Original, { toolLoading: { mode: 'all-resident' } });
+    if (typeof ctx.tools.setRoot === 'function') await mount(await import('@deepseek-ai/dsh-tool-registry-native'));
+    const originalFiber = await mount(Original, { toolLoading: { mode: 'all-resident' } });
     const service = ctx.get('toolboxMcp')[Symbol.for('cordis.original')];
     const {
       update: originalUpdate,
@@ -105,6 +113,9 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
       previewImport: originalPreviewImport,
       updateHint: originalUpdateHint,
     } = service;
+    const gatewayGet = Object.getOwnPropertyDescriptor(service.ctx, 'get');
+    const originalTools = service.tools;
+    const originalWorkspaceAdd = service.addWorkspaceServer;
     const companion = await mount(enhanced);
     await Promise.all([...ctx.registry.values()].flatMap(registration => [...registration.fibers].map(fiber => fiber.await())));
     assert.equal(ctx.get('toolboxMcp')[Symbol.for('cordis.original')], service, 'one original service owner');
@@ -113,6 +124,36 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
     assert.notEqual(service.exportGlobalJson, originalExport, 'timeout export adapter activated');
     assert.notEqual(service.importJson, originalImportJson, 'importJson adapter activated');
     assert.notEqual(service.previewImport, originalPreviewImport, 'previewImport adapter activated');
+
+    const fixtureTool = {
+      name: 'mcp__fixture-timeout__example', description: 'fixture', parameters: { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: () => [] }, execute() { assert.fail('not a real MCP connection'); },
+    };
+    const unregister = ctx.tools.register(fixtureTool);
+    const traced = ctx.get('toolboxMcp');
+    const readLoading = gateway => gateway.toolLoadingSettings().then(result => result.tools.map(tool => tool.name));
+    const cold = await readLoading(traced);
+    assert.ok(cold.includes(fixtureTool.name), 'cold traced inventory sees managed tools');
+    const listing = await traced.list();
+    assert.equal(listing.servers.length, 2);
+    assert.equal((await ctx.get('toolboxMcp').status('fixture-timeout')).server.toolCount, 1);
+    assert.deepEqual((await service.tools({ name: 'fixture-timeout' })).tools, [{ name: fixtureTool.name, description: 'fixture', parameters: fixtureTool.parameters }]);
+    assert.ok(service.collectAvailableTools().some(tool => tool.name === fixtureTool.name));
+    assert.ok(traced.collectAvailableTools().some(tool => tool.name === fixtureTool.name), 'traced direct collector');
+    const globalLoading = await readLoading(service);
+    assert.ok(globalLoading.includes(fixtureTool.name));
+    assert.deepEqual(await readLoading(ctx.get('toolboxMcp')), globalLoading, 'traced loading view matches gateway');
+    if (typeof ctx.tools.setRoot === 'function') {
+      assert.equal(ctx.tools.schemas, undefined, 'no global shim');
+      const agent = {};
+      const hidden = createScope(ctx, agent);
+      const release = hidden.ctx.get('tools').restrict({ deny: [fixtureTool.name] });
+      assert.ok(!service.ctx.tools.schemas(agent).some(tool => tool.name === fixtureTool.name));
+      release();
+      await hidden.dispose();
+    }
+    unregister();
+    assert.equal((await service.status('fixture-timeout')).server.toolCount, 0);
 
     // 1. Existing global edit protection still blocks timeout-bearing update before any write.
     await assert.rejects(service.update({ name: 'fixture-timeout', transport: 'stdio', command: 'never-save' }), { code: 'TOOLBOX_STARTUP_TIMEOUT_EDIT_UNSUPPORTED' });
@@ -235,6 +276,72 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
     await wsFiber.dispose();
     scoped.dispose();
 
+    // Drive upstream's real agent/created, shared connection and projection code.
+    // The in-memory MCP substitute registers tools, never connects or starts a process.
+    const loader = ctx.get('loader')[Symbol.for('cordis.original')];
+    const load = loader.import;
+    const connections = new Map();
+    const projectName = 'mcp__project__example';
+    const client = {
+      name: 'fixture-project-client', inject: ['tools'],
+      apply(connection, config) {
+        const label = config.args[0];
+        const definition = { ...fixtureTool, name: projectName, description: label };
+        const remove = connection.tools.register(definition);
+        connections.set(label, { definition, remove, connection });
+      },
+    };
+    const mcpUrl = pathToFileURL(resolve.resolve('@deepseek-ai/dsh-mcp-client')).href;
+    loader.import = async function (name, ...args) {
+      if (name === '@deepseek-ai/dsh-mcp-client' || String(name) === mcpUrl) return client;
+      return load.call(this, name, ...args);
+    };
+    const agents = [];
+    const owner = await mount({ name: 'fixture-agents', inject: ['tools'], apply() {} });
+    for (const [wsPath, label] of [[wsA, 'A'], [wsB, 'B']]) {
+      await writeFile(join(wsPath, '.dsh', 'mcp.json'), JSON.stringify({
+        mcpServers: { project: { command: 'fixture-never-executed', args: [label] } },
+      }));
+      const agent = { id: label, session: { id: label, header: { id: label, cwd: wsPath } } };
+      const local = createScope(owner.ctx, agent);
+      states.push(local);
+      agent.ctx = local.ctx;
+      agents.push(agent);
+      await ctx.serial(scopeTarget(agent), 'agent/created', { agent });
+    }
+    assert.deepEqual([...connections.keys()], ['A', 'B']);
+    const api = ctx.get('toolboxMcp');
+    for (const agent of agents) {
+      const wsPath = agent.session.header.cwd;
+      const { definition } = connections.get(agent.id);
+      if (typeof ctx.tools.setRoot === 'function') {
+        assert.equal(agent.ctx.tools.schemas, undefined, 'do not patch the agent');
+        assert.equal(agent.ctx.get('tools').definitions, undefined);
+        assert.equal(connections.get(agent.id).connection.get('tools').schemas, undefined, 'not inherited by connection plugins');
+      }
+      assert.equal(ctx.tools.get(projectName, agent), definition, `projection in workspace ${agent.id}`);
+      assert.equal(ctx.tools.get(projectName), undefined, 'no global projection');
+      for (const gateway of [api, service]) {
+        const detail = await gateway.tools({ name: 'project', wsPath });
+        assert.deepEqual(detail.tools, [{ name: projectName, description: agent.id, parameters: fixtureTool.parameters }]);
+        const view = await gateway.getWorkspaceView({ wsPath });
+        assert.deepEqual(view.scopeErrors, []);
+        assert.deepEqual(view.mountErrors, []);
+        const loading = await gateway.workspaceToolLoading({ wsPath });
+        assert.equal(loading.tools.find(tool => tool.name === projectName)?.description, agent.id, 'loading metadata follows the selected project');
+        assert.equal(view.servers[0].toolCount, 1);
+      }
+    }
+    const [agentA, agentB] = agents;
+    assert.equal((await readLoading(api)).filter(name => name === projectName).length, 1, 'global management view deduplicates live project tools');
+    connections.get('A').remove();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.tools.get(projectName, agentA), undefined, 'project A disconnect removes its projection');
+    assert.equal(ctx.tools.get(projectName, agentB), connections.get('B').definition);
+    assert.deepEqual((await api.tools({ name: 'project', wsPath: wsA })).tools, []);
+    assert.equal((await api.tools({ name: 'project', wsPath: wsB })).tools.length, 1);
+    loader.import = load;
+
     // 6. Whole-container !!js expressions (env/args) are rejected cleanly without modifying the original file.
     const unsafeEnvPatch = `- insert:
     - id: unsafe-env-fixture
@@ -291,6 +398,11 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
 
     // 8. Unload restores all decorated methods and removes policy guards/hooks.
     await companion.dispose();
+    if (typeof ctx.tools.setRoot === 'function') assert.equal(service.ctx.tools.schemas, undefined, 'gateway adapter removed');
+    assert.deepEqual(Object.getOwnPropertyDescriptor(service.ctx, 'get'), gatewayGet, 'restore explicit getter');
+    assert.equal(service.tools, originalTools, 'restore gateway method');
+    assert.equal(service.addWorkspaceServer, originalWorkspaceAdd, 'remove both layers of workspace adaptation');
+    assert.equal(ctx.tools.get(projectName, agentB), connections.get('B').definition, 'original still owns its project tools');
     assert.equal(service.update, originalUpdate, 'unload restores exact original update');
     assert.equal(service.exportGlobalJson, originalExport, 'unload restores exact original export');
     assert.equal(service.importJson, originalImportJson, 'unload restores exact original importJson');
@@ -300,6 +412,8 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
     assert.equal((await decision('mcp__playwright-chrome__browser_snapshot', {}, 'read-only')).kind, 'allow');
     assert.equal(ctx.tools.checkGuards({ name: 'mcp__leo-env__fixture-unlisted', arguments: {} }), undefined);
     assert.equal(ctx.tools.checkGuards({ name: 'mcp__knowledge__fixture-unlisted', arguments: {} }), undefined);
+    await originalFiber.dispose();
+    assert.equal(ctx.tools.get(projectName, agentB), undefined, 'unloading the original retracts its own projections');
   } finally {
     try { for (const fiber of states.reverse()) await fiber.dispose(); }
     finally { await rm(work, { recursive: true, force: true }); }
@@ -309,6 +423,19 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
 // The pure SlotCore module is embedded in the installed frontend. Select by its
 // stable export names, rather than by minified function or asset identifiers.
 async function installedSlotCore() {
+  const name = '@deepseek-ai/dsh-client-ui-slots';
+  let clientPath;
+  try { clientPath = resolve.resolve(`${name}/client`); }
+  catch (error) { if (!['MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED'].includes(error.code)) throw error; }
+  if (clientPath) {
+    const client = await readFile(clientPath, 'utf8');
+    let slots;
+    compileFunction(client, ['window'])({ __ModuleLoader__: { load({ id, factory }) {
+      assert.equal(id, name);
+      slots = factory();
+    } } });
+    return slots.SlotCore;
+  }
   const frontend = dirname(resolve.resolve('@deepseek-ai/dsh-web-frontend/package.json'));
   const html = await readFile(join(frontend, 'dist', 'index.html'), 'utf8');
   const entry = html.match(/src="\.\/assets\/(index-[^"/]+\.js)"/)?.[1];
@@ -337,7 +464,7 @@ async function registeredFactory(url, id, React) {
 
 test(`installed frontend SlotCore decorates actual toolbox ${upstream.version} registrations and restores them`, async () => {
   const Core = await installedSlotCore();
-  const React = require('react');
+  const React = createRequire(process.env.DSH_TEST_REACT_ANCHOR || import.meta.url)('react');
   const original = await registeredFactory(new URL(upstream.exports['./client'], upstreamRoot), upstream.name, React);
   const companion = await registeredFactory(new URL('../client.js', import.meta.url), manifest.name, React);
   const core = new Core();

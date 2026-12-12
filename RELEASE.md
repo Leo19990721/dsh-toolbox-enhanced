@@ -1,3 +1,9 @@
+# Toolbox Enhanced 0.1.10
+
+- 适配 DSH 0.3.0-rc.1 原生工具注册表。社区原版 1.16.1 和 1.16.4 在新版上能加载，但读取列表会因 `ctx.tools.schemas` 不存在而失败。增强仅在原版工具箱网关内按作用域读取 `getAll`，使用宿主的 `projectToolSchema` 返回独立的参数快照，卸载即撤销。
+- 兼容 React 19 的面板 `ref`，保留 React 18 的原版引用和焦点处理；集成测试覆盖两代客户端的 SlotCore 加载及注册恢复。
+- 在 DSH 0.2.2-rc.5、0.3.0-rc.1 上分别使用社区原版 1.16.1、1.16.4 回归。未连接真实 MCP，也未操作桌面。社区版的会话级 ToolSearch 不在网关适配范围内，0.3.0-rc.1 上仍可能退化。建议保留已有的 `toolLoading.mode: all-resident`，或仅对本次启动设置 `DSH_MCP_TOOL_SEARCH=off`，保留权限审批和会话门控，详见 [安装说明](README.md#安装)。
+
 # Toolbox Enhanced 0.1.9
 
 - 修复 `lib/local-policy.js` 权限漏覆盖：为 `playwright-chrome` 补齐与 `playwright` 完全一致的权限限制（只读及未知非可写模式禁止、工作区读写弹窗审批、完全权限放行）；恢复 `leo-env` 10 项工具白名单、非完全权限拦截及副作用审批（保留 `pm2_control` `list`/`jlist` 只读豁免），恢复 `knowledge` 4 项只读工具白名单，防止未登记工具被额外放权。

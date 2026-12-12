@@ -45,10 +45,10 @@ test('a new explicit startup timeout is rejected even without a matching loader 
 const reactRequire = createRequire(process.env.DSH_TEST_REACT_ANCHOR || import.meta.url);
 const React = reactRequire('react');
 const h = React.createElement;
-function tabTree() {
+function tabTree(ref) {
   const ability = h('div', { className: 'dsh-mcp-seg' }, h('button', { 'aria-selected': true }, 'MCP'));
   const head = h('div', { className: 'dsh-mcp-head' }, h('div', { className: 'dsh-mcp-title' }, '扩展中心'), ability, h('div', { className: 'dsh-mcp-head-actions' }, h('button', {}, '添加'), h(function EntryMenu() {}, {})), h('button', {}, '关闭'));
-  return h('div', { className: 'dsh-mcp-panel-overlay' }, h('div', { className: 'dsh-mcp-panel', role: 'dialog' }, h('div', { className: 'dsh-mcp-wrap' }, head, h('div', { id: 'live-content' }, 'original body'))));
+  return h('div', { className: 'dsh-mcp-panel-overlay' }, h('div', { ref, className: 'dsh-mcp-panel', role: 'dialog' }, h('div', { className: 'dsh-mcp-wrap' }, head, h('div', { id: 'live-content' }, 'original body'))));
 }
 function find(node, predicate) { if (Array.isArray(node)) return node.map(child => find(child, predicate)).find(Boolean); if (!node || typeof node !== 'object') return; return predicate(node) ? node : find(node.props?.children, predicate); }
 test('native shell retains original controls, content and window geometry without copying components', async () => {
@@ -60,6 +60,22 @@ test('native shell retains original controls, content and window geometry withou
   assert.equal(find(enhanced, n => n.props.className === 'dsh-mcp-panel').props.role, 'dialog');
   assert.equal(find(enhanced, n => n.type === 'h2').props.children, 'sidebarLabel');
   assert.equal(find(enhanced, n => n.type?.name === 'EntryMenu'), undefined);
+});
+test('dialog forwards the upstream panel ref without invoking React warning getters', async t => {
+  const { enhancePanel } = await load('client-shell.js');
+  const warn = t.mock.method(console, 'error', () => {});
+  const upstream = React.createRef(), focus = React.createRef();
+  const panel = enhancePanel(tabTree(upstream), React, () => {}, key => key, focus);
+  const dialog = find(panel, n => n.props.role === 'dialog');
+  const attach = Object.getOwnPropertyDescriptor(dialog.props, 'ref')?.value ?? dialog.ref;
+  const node = {};
+  attach(node);
+  assert.equal(upstream.current, node);
+  assert.equal(focus.current, node);
+  attach(null);
+  assert.equal(upstream.current, null);
+  assert.equal(focus.current, null);
+  assert.equal(warn.mock.callCount(), 0);
 });
 test('a recognised overlay with an unfamiliar panel structure remains untouched', async () => {
   const { enhancePanel } = await load('client-shell.js');

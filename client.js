@@ -38,7 +38,8 @@ function enhancePanel(tree, React, close, t, focusRef) {
     const titlebar = h('header', { className: 'dsh-mcp-native-titlebar' }, h('h2', null, t('sidebarLabel')),
       h('button', { type: 'button', className: 'dsh-mcp-native-close', onClick: close, 'aria-label': t('close'), title: t('close') }, '×'));
     const content = React.cloneElement(wrap, {}, titlebar, h('div', { className: 'dsh-mcp-native-columns' }, navigation, body));
-    const originalRef = dialog.ref;
+    // React 18 warns on props.ref, React 19 on element.ref. Use only the data property.
+    const originalRef = Object.getOwnPropertyDescriptor(dialog.props, 'ref')?.value ?? Object.getOwnPropertyDescriptor(dialog, 'ref')?.value;
     const ref = value => { if (typeof originalRef === 'function') originalRef(value); else if (originalRef) originalRef.current = value; if (focusRef) focusRef.current = value; };
     return React.cloneElement(node, { className: node.props.className + ' dsh-toolbox-enhanced' }, React.cloneElement(dialog, { ref, 'aria-label': t('sidebarLabel'), 'data-native-toolbox-dialog': '', onKeyDown: event => modalKey(event, close) }, content));
   });
