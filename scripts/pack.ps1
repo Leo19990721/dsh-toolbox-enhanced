@@ -26,7 +26,7 @@ if ($InstalledRuntime) {
 } else {
   Invoke-Node -NodeArgs @('scripts/test.mjs')
 }
-foreach ($file in @('host.js','client.js','src/client-shell.js','src/startup-timeout.js')) { Invoke-Node -NodeArgs @('--check', $file) }
+foreach ($file in @('host.js','client.js','lib/local-policy.js','src/client-shell.js','src/mcp-roundtrip.js','src/startup-timeout.js')) { Invoke-Node -NodeArgs @('--check', $file) }
 $tarball = Join-Path $root ".local-install/dsh-toolbox-enhanced-$($manifest.version).tgz"
 if ($PnpmPath) { Invoke-Node -NodeArgs @($PnpmPath, 'pack', '--out', $tarball) }
 else { Push-Location $root; try { & pnpm pack --out $tarball; if ($LASTEXITCODE -ne 0) { throw 'pnpm pack failed' } } finally { Pop-Location } }

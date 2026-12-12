@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 const root = new URL('../', import.meta.url);
@@ -111,15 +113,248 @@ test('the timeout adapter leaves unavailable upstream methods alone', async () =
   assert.deepEqual(Object.getOwnPropertyDescriptors(service), before);
 });
 
-test('local safety policy allows workspace-write Playwright with approval while blocking read-only Playwright', async () => {
-  const { toolDenial, needsSideEffectApproval, sideEffectApprovalReason } = await import(new URL('lib/local-policy.js', root));
-  assert.ok(toolDenial('mcp__playwright__browser_snapshot', 'read-only'));
-  assert.equal(toolDenial('mcp__playwright__browser_snapshot', 'workspace-write'), undefined);
-  assert.equal(needsSideEffectApproval('mcp__playwright__browser_snapshot', {}, 'workspace-write'), true);
-  assert.ok(sideEffectApprovalReason('mcp__playwright__browser_snapshot', {}, 'workspace-write'));
-  assert.equal(needsSideEffectApproval('mcp__playwright__browser_snapshot', {}, 'danger-full-access'), false);
-  assert.equal(toolDenial('mcp__knowledge__future_tool', 'workspace-write'), undefined);
+test('local safety policy restricts both Playwright browsers identically and enforces leo-env and knowledge controls', async () => {
+  const { sourceAllowlists, toolDenial, needsSideEffectApproval, sideEffectApprovalReason } = await import(new URL('lib/local-policy.js', root));
+  assert.ok(Array.isArray(sourceAllowlists['leo-env']) && sourceAllowlists['leo-env'].length === 10);
+  assert.deepEqual(sourceAllowlists.knowledge, ['knowledge_search', 'knowledge_read', 'knowledge_related', 'knowledge_status']);
+  for (const browserTool of ['mcp__playwright__browser_snapshot', 'mcp__playwright-chrome__browser_snapshot']) {
+    assert.ok(toolDenial(browserTool, 'read-only'), `${browserTool} denied in read-only`);
+    assert.ok(toolDenial(browserTool, 'unknown-mode'), `${browserTool} fails closed on unknown mode`);
+    assert.equal(toolDenial(browserTool, 'workspace-write'), undefined, `${browserTool} not denied in workspace-write`);
+    assert.equal(needsSideEffectApproval(browserTool, {}, 'workspace-write'), true, `${browserTool} asks in workspace-write`);
+    assert.ok(sideEffectApprovalReason(browserTool, {}, 'workspace-write'));
+    assert.equal(toolDenial(browserTool, 'danger-full-access'), undefined);
+    assert.equal(needsSideEffectApproval(browserTool, {}, 'danger-full-access'), false);
+    assert.equal(sideEffectApprovalReason(browserTool, {}, 'danger-full-access'), undefined);
+  }
+  // leo-env: allowlist + privileged denied outside full-access + approval on mutating actions
+  assert.equal(toolDenial('mcp__leo-env__port_audit', 'read-only'), undefined);
+  assert.equal(needsSideEffectApproval('mcp__leo-env__port_audit', {}, 'danger-full-access'), false);
+  assert.ok(toolDenial('mcp__leo-env__pm2_control', 'read-only'));
+  assert.ok(toolDenial('mcp__leo-env__pm2_control', 'workspace-write'));
+  assert.ok(toolDenial('mcp__leo-env__url_ssh', 'workspace-write'));
+  assert.equal(toolDenial('mcp__leo-env__pm2_control', 'danger-full-access'), undefined);
+  assert.equal(needsSideEffectApproval('mcp__leo-env__pm2_control', { action: 'restart' }, 'danger-full-access'), true);
+  assert.ok(sideEffectApprovalReason('mcp__leo-env__pm2_control', { action: 'restart' }, 'danger-full-access'));
+  assert.equal(needsSideEffectApproval('mcp__leo-env__pm2_control', { action: 'list' }, 'danger-full-access'), false);
+  assert.equal(needsSideEffectApproval('mcp__leo-env__pm2_control', { action: 'jlist' }, 'danger-full-access'), false);
+  assert.ok(toolDenial('mcp__leo-env__unlisted_tool', 'danger-full-access'));
+  // knowledge: 4 read-only tools allowed, unlisted tools denied fail-closed
+  assert.equal(toolDenial('mcp__knowledge__knowledge_search', 'read-only'), undefined);
+  assert.equal(toolDenial('mcp__knowledge__knowledge_status', 'workspace-write'), undefined);
+  assert.ok(toolDenial('mcp__knowledge__future_tool', 'workspace-write'));
+  assert.ok(toolDenial('mcp__knowledge__future_tool', 'danger-full-access'));
+  // unrelated MCP servers remain untouched
   assert.equal(toolDenial('mcp__custom__anything', 'read-only'), undefined);
+  assert.equal(needsSideEffectApproval('mcp__custom__anything', {}, 'workspace-write'), false);
+});
+
+test('mcp-roundtrip rejects whole-container !!js expressions and non-round-trippable values while accepting safe env templates', async () => {
+  const {
+    UNSAFE_ROUNDTRIP_CODE,
+    assertRoundTrippableExpression,
+    inspectManagedPatchEntries,
+    prepareIncomingImport,
+    validateStartupTimeoutMs,
+  } = await load('mcp-roundtrip.js');
+  assert.deepEqual(assertRoundTrippableExpression('(process.env.DEMO ?? "")', 'demo', 'env.DEMO'), {
+    template: '${DEMO}',
+    canonical: '!!js (process.env.DEMO ?? "")',
+  });
+  assert.deepEqual(assertRoundTrippableExpression('"Bearer " + (process.env.TOKEN ?? "dev")', 'demo', 'headers.Auth'), {
+    template: 'Bearer ${TOKEN:-dev}',
+    canonical: '!!js "Bearer " + (process.env.TOKEN ?? "dev")',
+  });
+  assert.throws(() => assertRoundTrippableExpression('dshHomePath("a")', 'demo', 'cwd'), { code: UNSAFE_ROUNDTRIP_CODE });
+  assert.throws(() => assertRoundTrippableExpression('"plain-only"', 'demo', 'env.X'), { code: UNSAFE_ROUNDTRIP_CODE });
+  assert.throws(() => assertRoundTrippableExpression('(process.env.X ?? "a}b")', 'demo', 'env.X'), { code: UNSAFE_ROUNDTRIP_CODE });
+  assert.throws(() => assertRoundTrippableExpression('"${FAKE}" + (process.env.X ?? "")', 'demo', 'env.X'), { code: UNSAFE_ROUNDTRIP_CODE });
+  assert.throws(() => assertRoundTrippableExpression('" " + (process.env.X ?? "")', 'demo', 'command', { trimSensitive: true }), { code: UNSAFE_ROUNDTRIP_CODE });
+
+  const envContainerPatch = `- insert:\n    - id: mcp-bad-env\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: bad-env\n        transport: stdio\n        command: node\n        env: !!js "{ FOO: process.env.FOO }"\n`;
+  assert.throws(() => inspectManagedPatchEntries(envContainerPatch), { code: UNSAFE_ROUNDTRIP_CODE });
+
+  const argsContainerPatch = `- insert:\n    - id: mcp-bad-args\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: bad-args\n        transport: stdio\n        command: node\n        args: !!js "['--port', '3000']"\n`;
+  assert.throws(() => inspectManagedPatchEntries(argsContainerPatch), { code: UNSAFE_ROUNDTRIP_CODE });
+
+  assert.throws(() => prepareIncomingImport({ mcpServers: { bad: { command: 'node', env: '!!js { A: "1" }' } } }), { code: UNSAFE_ROUNDTRIP_CODE });
+  assert.throws(() => prepareIncomingImport({ mcpServers: { bad: { command: 'node', args: '!!js ["--a"]' } } }), { code: UNSAFE_ROUNDTRIP_CODE });
+  assert.throws(() => prepareIncomingImport({ mcpServers: { bad: { command: 'node', startupTimeoutMs: '!!js 60000' } } }), { code: UNSAFE_ROUNDTRIP_CODE });
+  assert.throws(() => validateStartupTimeoutMs(0, 'bad'), /startupTimeoutMs/);
+  assert.throws(() => validateStartupTimeoutMs('60000', 'bad'), /startupTimeoutMs/);
+  assert.equal(validateStartupTimeoutMs(60000, 'good'), 60000);
+
+  const ok = prepareIncomingImport({ mcpServers: { good: { command: 'node', startupTimeoutMs: 60000 } } });
+  assert.equal(ok.hasAnyTimeout, true);
+  assert.equal(ok.timeoutsByName.get('good'), 60000);
+  assert.equal(Object.hasOwn(ok.sanitized.mcpServers.good, 'startupTimeoutMs'), false);
+});
+
+test('exportGlobalJson loader fallback rejects whole-container __jsExpr and previewImport rejects unsafe expressions', async () => {
+  const { installStartupTimeout } = await load('startup-timeout.js');
+  const { UNSAFE_ROUNDTRIP_CODE } = await load('mcp-roundtrip.js');
+  const badEntry = {
+    options: {
+      name: '@deepseek-ai/dsh-mcp-client',
+      config: { serverName: 'expr-env', transport: 'stdio', command: 'node', env: { __jsExpr: '{ A: "1" }' } },
+    },
+  };
+  let previewCalls = 0;
+  const service = {
+    exportGlobalJson: async () => ({ count: 1, json: JSON.stringify({ mcpServers: { 'expr-env': { command: 'node', env: { 0: '!' } } } }) }),
+    previewImport: async payload => { previewCalls += 1; return payload; },
+  };
+  const dispose = installStartupTimeout(service, { loader: { entries: () => [badEntry] } });
+  try {
+    await assert.rejects(service.exportGlobalJson(), { code: UNSAFE_ROUNDTRIP_CODE });
+    await assert.rejects(service.previewImport({ json: { mcpServers: { x: { command: 'node', args: '!!js ["--a"]' } } } }), { code: UNSAFE_ROUNDTRIP_CODE });
+    assert.equal(previewCalls, 0);
+  } finally { dispose(); }
+});
+
+test('missing patchPath, missing atomic write, missing composition API, and failed reconcile all reject without modifying original files', async () => {
+  const { installStartupTimeout } = await load('startup-timeout.js');
+  const {
+    ATOMIC_WRITE_UNAVAILABLE_CODE,
+    COMPOSITION_API_UNAVAILABLE_CODE,
+    STARTUP_TIMEOUT_WRITE_CODE,
+  } = await load('mcp-roundtrip.js');
+  const work = await mkdtemp(join(tmpdir(), 'dsh-toolbox-failclosed-'));
+  const patch = join(work, 'cordis.patch.yml');
+  const originalPatch = `- insert:\n    - id: mcp-existing\n      name: '@deepseek-ai/dsh-mcp-client'\n      disabled: true\n      config:\n        serverName: existing\n        transport: stdio\n        command: node\n`;
+  try {
+    await writeFile(patch, originalPatch, 'utf8');
+
+    // 1. Missing patchPath: reject startupTimeoutMs importJson & add instead of falling back to upstream.
+    let upstreamCalls = 0;
+    const noPatchService = {
+      importJson: async () => { upstreamCalls += 1; return { persisted: 'applied' }; },
+      add: async () => { upstreamCalls += 1; return { persisted: 'applied' }; },
+    };
+    const disposeNoPatch = installStartupTimeout(noPatchService, { loader: { entries: () => [] } });
+    try {
+      await assert.rejects(
+        noPatchService.importJson({ json: { mcpServers: { slow: { command: 'node', startupTimeoutMs: 60000 } } } }),
+        { code: STARTUP_TIMEOUT_WRITE_CODE },
+      );
+      await assert.rejects(
+        noPatchService.add({ name: 'slow', transport: 'stdio', command: 'node', startupTimeoutMs: 60000 }),
+        { code: STARTUP_TIMEOUT_WRITE_CODE },
+      );
+      assert.equal(upstreamCalls, 0);
+    } finally { disposeNoPatch(); }
+
+    const includeEntry = { options: { id: 'include', name: 'cordis:include', config: { path: join(work, 'base.yml') } } };
+
+    // 2. Missing @deepseek-ai/dsh-atomic-write: reject before writing, never degrade to raw writeFile.
+    const noAtomicService = {
+      previewImport: async () => ({ added: ['slow'], updated: [], removed: [], conflicts: [], warnings: [] }),
+      importJson: async () => { upstreamCalls += 1; },
+      add: async () => { upstreamCalls += 1; },
+    };
+    const noAtomicCtx = {
+      loader: { entries: () => [includeEntry], import: async () => { throw new Error('module unavailable'); } },
+      get: () => undefined,
+    };
+    const disposeNoAtomic = installStartupTimeout(noAtomicService, noAtomicCtx);
+    try {
+      await assert.rejects(
+        noAtomicService.importJson({ json: { mcpServers: { slow: { command: 'node', startupTimeoutMs: 60000 } } } }),
+        { code: ATOMIC_WRITE_UNAVAILABLE_CODE },
+      );
+      await assert.rejects(
+        noAtomicService.add({ name: 'slow', transport: 'stdio', command: 'node', startupTimeoutMs: 60000 }),
+        { code: ATOMIC_WRITE_UNAVAILABLE_CODE },
+      );
+      assert.equal(await readFile(patch, 'utf8'), originalPatch, 'missing atomic write leaves patch untouched');
+    } finally { disposeNoAtomic(); }
+
+    // 3. profileContext present but @deepseek-ai/dsh-app-boot missing: reject before writing.
+    let atomicWrites = 0;
+    const mockAtomic = {
+      withFileLock: async (_path, fn) => fn(),
+      writeFileAtomic: async (target, content) => { atomicWrites += 1; await writeFile(target, content, 'utf8'); },
+    };
+    const noBootCtx = {
+      loader: {
+        entries: () => [includeEntry],
+        import: async id => (id === '@deepseek-ai/dsh-atomic-write' ? mockAtomic : null),
+      },
+      get: key => (key === 'profileContext' ? { name: 'fixture' } : key === 'loader' ? noBootCtx.loader : undefined),
+    };
+    const noBootService = {
+      previewImport: async () => ({ added: ['slow'], updated: [], removed: [], conflicts: [], warnings: [] }),
+      importJson: async () => {},
+      add: async () => {},
+    };
+    const disposeNoBoot = installStartupTimeout(noBootService, noBootCtx);
+    try {
+      await assert.rejects(
+        noBootService.importJson({ json: { mcpServers: { slow: { command: 'node', startupTimeoutMs: 60000 } } } }),
+        { code: COMPOSITION_API_UNAVAILABLE_CODE },
+      );
+      assert.equal(atomicWrites, 0, 'missing composition API rejects before any disk write');
+      assert.equal(await readFile(patch, 'utf8'), originalPatch);
+    } finally { disposeNoBoot(); }
+
+    // 4. Reconcile failure after write: rolls back atomically so original bytes are preserved.
+    let reconcileCalls = 0;
+    const failingBoot = {
+      composeEntries: () => [],
+      readProfilePatches: () => [],
+      reconcileProfilePatches: async () => {
+        reconcileCalls += 1;
+        if (reconcileCalls === 1) throw new Error('synthetic reconcile failure');
+        return [];
+      },
+    };
+    const rollbackCtx = {
+      loader: {
+        entries: () => [includeEntry],
+        import: async id => (id === '@deepseek-ai/dsh-atomic-write' ? mockAtomic : id === '@deepseek-ai/dsh-app-boot' ? failingBoot : null),
+      },
+      get: key => (key === 'profileContext' ? { name: 'fixture' } : key === 'loader' ? rollbackCtx.loader : undefined),
+    };
+    const rollbackService = {
+      previewImport: async () => ({ added: ['slow'], updated: [], removed: [], conflicts: [], warnings: [] }),
+      importJson: async () => {},
+    };
+    const disposeRollback = installStartupTimeout(rollbackService, rollbackCtx);
+    try {
+      await assert.rejects(
+        rollbackService.importJson({ json: { mcpServers: { slow: { command: 'node', startupTimeoutMs: 60000 } } } }),
+        /synthetic reconcile failure/,
+      );
+      assert.equal(await readFile(patch, 'utf8'), originalPatch, 'failed reconcile rolls back patch bytes exactly');
+    } finally { disposeRollback(); }
+
+    // 5. Unregistered workspace is rejected before reading any file in that directory.
+    const unregisteredWs = join(work, 'unregistered');
+    await mkdir(join(unregisteredWs, '.dsh'), { recursive: true });
+    const unregConfig = JSON.stringify({ mcpServers: { secret: { command: 'node', env: '!!js { A: "1" }', startupTimeoutMs: 60000 } } });
+    await writeFile(join(unregisteredWs, '.dsh', 'mcp.json'), unregConfig, 'utf8');
+    let wsUpstreamCalls = 0;
+    const wsService = {
+      exportWorkspaceJson: async () => { wsUpstreamCalls += 1; return { json: '{}' }; },
+      importWorkspaceJson: async () => { wsUpstreamCalls += 1; return {}; },
+    };
+    const wsCtx = {
+      loader: { entries: () => [] },
+      get: key => (key === 'workspaceRegistry' ? { list: () => [] } : undefined),
+    };
+    const disposeWs = installStartupTimeout(wsService, wsCtx);
+    try {
+      await assert.rejects(wsService.exportWorkspaceJson({ wsPath: unregisteredWs }), /不在已注册的工作区列表/);
+      await assert.rejects(
+        wsService.importWorkspaceJson({ wsPath: unregisteredWs, json: { mcpServers: { ok: { command: 'node' } } } }),
+        /不在已注册的工作区列表/,
+      );
+      assert.equal(wsUpstreamCalls, 0);
+      assert.equal(await readFile(join(unregisteredWs, '.dsh', 'mcp.json'), 'utf8'), unregConfig);
+    } finally { disposeWs(); }
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
 });
 
 test('slot decoration restores original registrations exactly and keeps upstream update RPC', async () => {
