@@ -1,9 +1,10 @@
 import { realpathSync } from 'node:fs';
 import { toolDenial, sideEffectApprovalReason } from './lib/local-policy.js';
 import { installStartupTimeout } from './src/startup-timeout.js';
+import { installToolSearchCompat } from './src/tool-search-compat.js';
 export const name = 'toolbox-enhanced';
 export const inject = ['tools', 'sandboxPolicy'];
-export function apply(ctx) {
+export function apply(ctx, config) {
   ctx.tools.guard(exec => toolDenial(exec.name, ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode, exec.arguments ?? {}));
   ctx.on('tools/pre-execute', async (exec, next) => {
     const mode = ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode;
@@ -21,7 +22,14 @@ export function apply(ctx) {
     // workspace excludes. Adapt only this gateway's property reads, including
     // Cordis calls traced to its definition site. Never modify the Host registry.
     if (typeof ctx.tools.schemas !== 'function' && typeof ctx.tools.getAll === 'function') {
+      let compatCancelled = false;
+      let disposeToolSearchCompat = null;
+      scope.effect(() => () => {
+        compatCancelled = true;
+        return disposeToolSearchCompat?.();
+      }, 'toolbox-enhanced: adapt ToolSearch for 0.3.0+');
       const { projectToolSchema } = await scope.loader.import('@deepseek-ai/dsh-tools');
+      if (compatCancelled) return;
       const adapt = tools => new Proxy(tools, {
         get(target, property) {
           if (property === 'schemas') return key => target.getAll(key).map(tool => projectToolSchema(tool, true));
@@ -100,6 +108,16 @@ export function apply(ctx) {
             }), args);
           });
         }
+      }
+      disposeToolSearchCompat = await installToolSearchCompat(service, scope, {
+        projectToolSchema,
+        toolboxManifestPath: config?.toolboxManifestPath,
+        isCancelled: () => compatCancelled,
+      });
+      if (compatCancelled) {
+        const pending = disposeToolSearchCompat;
+        disposeToolSearchCompat = null;
+        await pending?.();
       }
     }
   });

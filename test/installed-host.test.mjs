@@ -420,6 +420,637 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
   }
 });
 
+test(`installed 0.3.0+ Host runs adapted ToolSearch end-to-end with ${upstream.version}`, { timeout: 20_000 }, async t => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { Loader } = await import('@deepseek-ai/cordis-plugin-loader');
+  const { default: Tools } = await import('@deepseek-ai/dsh-tools');
+  let ToolStep;
+  try { ({ ToolStep } = await import('@deepseek-ai/dsh-tools/pipeline')); } catch { /* 0.2.2 host */ }
+  if (typeof ToolStep?.capture !== 'function') {
+    t.skip('only applicable on DSH 0.3.0+ with ToolStep');
+    return;
+  }
+  const { default: SystemPrompt } = await import('@deepseek-ai/dsh-system-prompt');
+  const { default: SessionProjection } = await import('@deepseek-ai/dsh-session-projection');
+  const { default: SessionDataPersisted } = await import('@deepseek-ai/dsh-session-data-persisted');
+  const { default: SessionStore, Session } = await import('@deepseek-ai/dsh-session-store');
+  const { default: SandboxPolicy } = await import('@deepseek-ai/dsh-sandbox-policy');
+  const { createScope } = await import('@deepseek-ai/dsh-scope');
+  const { default: Original } = await import(new URL(upstream.exports['.'], upstreamRoot));
+  const enhanced = await import('../host.js');
+
+  const ctx = new Context(), states = [];
+  ctx.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
+  const work = await mkdtemp(join(tmpdir(), 'dsh-toolbox-toolsearch-test-'));
+  const patchPath = join(work, 'cordis.patch.yml');
+  await writeFile(patchPath, `- insert:
+    - id: mcp-manager-ui
+      name: dsh-toolbox-ui
+      config:
+        toolLoading:
+          mode: recommended
+          groups:
+            knowledge: resident
+          tools:
+            plugin_heavy_tool: deferred
+`, 'utf8');
+
+  async function mount(plugin, config) {
+    const fiber = ctx.plugin(plugin, config);
+    states.push(fiber);
+    await fiber.inertia;
+    assert.equal(fiber.state, 2, `active: ${plugin.name || plugin.default?.name || '<anonymous>'}`);
+    return fiber;
+  }
+
+  function applySystemUpdates(session, updates, step = 1) {
+    for (const { message, intent } of updates) {
+      session.append('system/message', { turn: 1, step, message }, intent);
+    }
+  }
+
+  async function createRealSession(id) {
+    const data = await ctx.sessionData.create({ id, version: 4, cwd: work, createdAt: Date.now(), isSeeded: false });
+    const session = Session.fromData(data, { mode: 'create', projections: ctx.sessions.messageProjections });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    states.push({ dispose: () => { detach(); return data.close(); } });
+    return session;
+  }
+
+  try {
+    await mount(Loader);
+    await ctx.loader.root.update([
+      { id: 'include', name: 'cordis:include', disabled: true, config: { path: join(work, 'base.yml') } },
+      { id: 'mcp-playwright', name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: { serverName: 'playwright', transport: 'stdio', command: 'fixture-never-executed' } },
+      { id: 'mcp-knowledge', name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: { serverName: 'knowledge', transport: 'stdio', command: 'fixture-never-executed' } },
+    ]);
+    await mount(SessionDataPersisted);
+    await mount(SessionStore);
+    await mount(SessionProjection);
+    await mount(SystemPrompt);
+    await mount(SandboxPolicy, { mode: 'danger-full-access', workspaceRoot: work });
+    await mount(Tools);
+    await mount(await import('@deepseek-ai/dsh-tool-registry-native'));
+
+    // Register resident + deferred MCP + deferred non-MCP plugin tools.
+    let snapCalls = 0, clickCalls = 0, heavyCalls = 0;
+    const toolOut = { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] };
+    ctx.tools.register({
+      name: 'core_pwsh', description: 'Run shell commands',
+      parameters: { type: 'object', properties: { cmd: { type: 'string' } }, additionalProperties: false },
+      output: toolOut, execute: async () => 'ok',
+    });
+    ctx.tools.register({
+      name: 'mcp__knowledge__knowledge_search', description: 'Search local knowledge base',
+      parameters: { type: 'object', properties: { q: { type: 'string' } }, additionalProperties: false },
+      output: toolOut, execute: async () => 'kb-ok',
+    });
+    ctx.tools.register({
+      name: 'mcp__playwright__browser_snapshot', description: 'Capture accessibility snapshot of browser page',
+      parameters: { type: 'object', properties: { url: { type: 'string' } }, additionalProperties: false },
+      output: toolOut, execute: async () => { snapCalls += 1; return 'snap-ok'; },
+    });
+    ctx.tools.register({
+      name: 'mcp__playwright__browser_click', description: 'Click an element on browser page',
+      parameters: { type: 'object', properties: { ref: { type: 'string' } }, additionalProperties: false },
+      output: toolOut, execute: async () => { clickCalls += 1; return 'click-ok'; },
+    });
+    ctx.tools.register({
+      name: 'plugin_heavy_tool', description: 'Rarely used heavy diagnostic workflow tool',
+      parameters: { type: 'object', properties: { target: { type: 'string' } }, additionalProperties: false },
+      output: toolOut, execute: async () => { heavyCalls += 1; return 'heavy-ok'; },
+    });
+    ctx.systemPrompt.section({ name: 'base:core', order: 10, text: 'Base system instructions.', interpolate: false });
+
+    const spOriginal = ctx.get('systemPrompt')[Symbol.for('cordis.original')];
+    const assembleBefore = Object.getOwnPropertyDescriptor(spOriginal, 'assemble');
+
+    const originalFiber = await mount(Original, {
+      toolLoading: {
+        mode: 'recommended',
+        groups: { knowledge: 'resident' },
+        tools: { plugin_heavy_tool: 'deferred' },
+      },
+    });
+    const service = ctx.get('toolboxMcp')[Symbol.for('cordis.original')];
+    const originalUpdateSettings = service.updateToolSearchSettings;
+
+    // 1. Before companion mounts: upstream fell back to legacy (assumed) and leaks all deferred tools.
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, true);
+    const owner = await mount({ name: 'fixture-ts-agents', inject: ['tools', 'systemPrompt'], apply() {} });
+    const session1 = await createRealSession('ts-session-1');
+    const agent1 = { id: 'agent-1', session: session1 };
+    const scope1 = createScope(owner.ctx, agent1);
+    states.push(scope1);
+    agent1.ctx = scope1.ctx;
+
+    const brokenStep = ToolStep.capture(ctx.tools, agent1);
+    const brokenAsm = await ctx.systemPrompt.assemble({ session: session1, scope: agent1, agent: agent1, toolStep: brokenStep });
+    assert.ok(brokenAsm.tools.some(tool => tool.name === 'mcp__playwright__browser_snapshot'), 'before companion: deferred tool leaks');
+
+    // 2. Mount companion with explicit manifest path for the tested upstream version.
+    const companion = await mount(enhanced, { toolboxManifestPath: upstreamManifest });
+    await Promise.all([...ctx.registry.values()].flatMap(registration => [...registration.fibers].map(fiber => fiber.await())));
+
+    const st = service.toolSearchRuntime.status();
+    assert.equal(st.generation, 'modern');
+    assert.equal(st.generationAssumed, false);
+    assert.equal(st.presentation.state, 'ready');
+    assert.equal(st.nativeDeclaration.state, 'ready');
+    assert.equal(st.restore.state, 'ready');
+    assert.equal(ctx.tools.schemas, undefined, 'global ctx.tools remains unmutated');
+    assert.equal(ctx.tools.definitions, undefined, 'global ctx.tools.definitions remains absent');
+    assert.equal(agent1.ctx.tools.schemas, undefined, 'agent.ctx.tools remains unmutated');
+
+    // 3. Step 1 assembly hides deferred MCP + per-tool deferred plugin tools, and emits catalog + guidance in systemUpdates.
+    const step1 = ToolStep.capture(ctx.tools, agent1);
+    const asm1 = await ctx.systemPrompt.assemble({ session: session1, scope: agent1, agent: agent1, toolStep: step1 });
+    const names1 = asm1.tools.map(tool => tool.name);
+    assert.ok(names1.includes('core_pwsh'));
+    assert.ok(names1.includes('mcp__knowledge__knowledge_search'));
+    assert.ok(names1.includes('tool_search'));
+    assert.equal(names1.includes('mcp__playwright__browser_snapshot'), false, 'deferred MCP tool hidden');
+    assert.equal(names1.includes('mcp__playwright__browser_click'), false, 'deferred MCP tool hidden');
+    assert.equal(names1.includes('plugin_heavy_tool'), false, 'per-tool deferred plugin tool hidden');
+
+    const updates1 = asm1.systemUpdates(false);
+    assert.ok(updates1.length > 0, 'systemUpdates emits initial system message');
+    applySystemUpdates(session1, updates1);
+    const sys1Text = updates1.flatMap(u => u.message.content.map(b => b.text)).join('\n');
+    assert.match(sys1Text, /## Deferred tool catalog/);
+    assert.match(sys1Text, /- browser_snapshot/);
+    assert.match(sys1Text, /- browser_click/);
+    assert.match(sys1Text, /- plugin_heavy_tool/);
+    assert.doesNotMatch(sys1Text, /knowledge_search/);
+    assert.equal(asm1.sections.find(s => s.name === 'tool-search:catalog')?.order, 142);
+
+    // 4. Real ctx.tools.execute denies undiscovered deferred tool; browse inspects without loading; search loads & unlocks.
+    const ac = new AbortController();
+    let nextCallSeq = 1;
+    const execCalls = async (agent, toolStep, list, log) => {
+      const batch = await ctx.tools.execute({
+        agent, toolStep, signal: ac.signal,
+        ...(log ? { log } : {}),
+        calls: list.map(([name, args]) => ({ type: 'tool-call', id: `c${nextCallSeq++}`, name, arguments: JSON.stringify(args) })),
+      });
+      return batch.results.map(r => r.result);
+    };
+
+    const [denied] = await execCalls(agent1, step1, [['mcp__playwright__browser_snapshot', {}]]);
+    assert.equal(denied.isError, true);
+    assert.match(denied.content[0].text, /tool_search/);
+    assert.equal(snapCalls, 0);
+
+    const [browsed] = await execCalls(agent1, step1, [['tool_search', { mode: 'browse', server: 'playwright' }]]);
+    assert.equal(browsed.isError, false);
+    const browsePayload = JSON.parse(browsed.content[0].text);
+    assert.ok(browsePayload.entries.some(i => i.name === 'mcp__playwright__browser_snapshot'));
+    // Still guarded after browse-only.
+    const [stillDenied] = await execCalls(agent1, step1, [['mcp__playwright__browser_snapshot', {}]]);
+    assert.equal(stillDenied.isError, true);
+
+    // Discover browser_snapshot via select:.
+    const [foundSnap] = await execCalls(agent1, step1, [['tool_search', { query: 'select:browser_snapshot' }]]);
+    assert.equal(foundSnap.isError, false);
+    const snapSearchOut = JSON.parse(foundSnap.content[0].text);
+    assert.ok(snapSearchOut.matches.some(m => m.name === 'mcp__playwright__browser_snapshot'));
+    assert.deepEqual(foundSnap.meta?.discoverySnapshot?.orderedNames, ['mcp__playwright__browser_snapshot']);
+
+    // Step 2: browser_snapshot is now visible & executable; browser_click and plugin_heavy_tool stay hidden.
+    const step2 = ToolStep.capture(ctx.tools, agent1);
+    const asm2 = await ctx.systemPrompt.assemble({ session: session1, scope: agent1, agent: agent1, toolStep: step2 });
+    const names2 = asm2.tools.map(tool => tool.name);
+    assert.ok(names2.includes('mcp__playwright__browser_snapshot'), 'discovered tool is now visible');
+    assert.equal(names2.includes('mcp__playwright__browser_click'), false);
+    assert.equal(names2.includes('plugin_heavy_tool'), false);
+    applySystemUpdates(session1, asm2.systemUpdates(false), 2);
+
+    const [ranSnap] = await execCalls(agent1, step2, [['mcp__playwright__browser_snapshot', {}]]);
+    assert.equal(ranSnap.isError, false);
+    assert.equal(snapCalls, 1);
+
+    // 5. Discover remaining deferred tools (logged to real session1) -> nothingToSearch hides tool_search and withdraws catalog + guidance via systemUpdates.
+    const [foundRest] = await execCalls(agent1, step2, [['tool_search', { query: 'select:browser_click,plugin_heavy_tool' }]], { turn: 1, step: 2 });
+    assert.equal(foundRest.isError, false);
+
+    const step3 = ToolStep.capture(ctx.tools, agent1);
+    const asm3 = await ctx.systemPrompt.assemble({ session: session1, scope: agent1, agent: agent1, toolStep: step3 });
+    const names3 = asm3.tools.map(tool => tool.name);
+    assert.ok(names3.includes('mcp__playwright__browser_snapshot'));
+    assert.ok(names3.includes('mcp__playwright__browser_click'));
+    assert.ok(names3.includes('plugin_heavy_tool'));
+    assert.equal(names3.includes('tool_search'), false, 'tool_search stripped when nothing left to search');
+    const updates3 = asm3.systemUpdates(false);
+    assert.ok(updates3.length > 0, 'withdraws previously admitted catalog and guidance');
+    applySystemUpdates(session1, updates3, 3);
+    const withdrawText = updates3.flatMap(u => u.message.content.map(b => b.text)).join('\n');
+    assert.match(withdrawText, /tool-search:catalog no longer apply/);
+    assert.match(withdrawText, /tool-search:guidance no longer apply/);
+
+    // Subsequent step emits zero redundant updates.
+    const asm3b = await ctx.systemPrompt.assemble({ session: session1, scope: agent1, agent: agent1, toolStep: step3 });
+    assert.deepEqual(asm3b.systemUpdates(false), []);
+
+    // Verify plugin_heavy_tool and browser_click now execute cleanly.
+    const ranRest = await execCalls(agent1, step3, [
+      ['mcp__playwright__browser_click', {}],
+      ['plugin_heavy_tool', {}],
+    ]);
+    assert.equal(ranRest[0].isError, false);
+    assert.equal(ranRest[1].isError, false);
+    assert.equal(clickCalls, 1);
+    assert.equal(heavyCalls, 1);
+
+    // 6. Cold agent attached to the same session restores all 3 discovered tools via SessionProjection.
+    const agentCold = { id: 'agent-cold', session: session1 };
+    const scopeCold = createScope(owner.ctx, agentCold);
+    states.push(scopeCold);
+    agentCold.ctx = scopeCold.ctx;
+    const stepCold = ToolStep.capture(ctx.tools, agentCold);
+    const asmCold = await ctx.systemPrompt.assemble({ session: session1, scope: agentCold, agent: agentCold, toolStep: stepCold });
+    assert.ok(asmCold.tools.some(tool => tool.name === 'mcp__playwright__browser_snapshot'));
+    assert.ok(asmCold.tools.some(tool => tool.name === 'plugin_heavy_tool'));
+    assert.equal(asmCold.tools.some(tool => tool.name === 'tool_search'), false);
+
+    // 7. Complete exclusive prompt preserves exclusive section, keeps host tools intact, strips obsolete tool_search, and waives discovery guard.
+    const sessionExcl = await createRealSession('ts-session-excl');
+    const agentExcl = { id: 'agent-excl', session: sessionExcl };
+    const scopeExcl = createScope(owner.ctx, agentExcl);
+    states.push(scopeExcl);
+    agentExcl.ctx = scopeExcl.ctx;
+    scopeExcl.ctx.systemPrompt.section({ name: 'exclusive:only', order: 1, text: 'EXCLUSIVE PROMPT ONLY', complete: true, interpolate: false });
+    const stepExcl = ToolStep.capture(ctx.tools, agentExcl);
+    const asmExcl = await ctx.systemPrompt.assemble({ session: sessionExcl, scope: agentExcl, agent: agentExcl, toolStep: stepExcl });
+    assert.deepEqual(asmExcl.sections.map(s => s.name), ['exclusive:only']);
+    assert.ok(asmExcl.tools.some(tool => tool.name === 'mcp__playwright__browser_snapshot'), 'complete prompt keeps host tools');
+    assert.ok(asmExcl.tools.some(tool => tool.name === 'plugin_heavy_tool'), 'complete prompt keeps host tools');
+    assert.equal(asmExcl.tools.some(tool => tool.name === 'tool_search'), false, 'complete prompt hides obsolete tool_search');
+    const [ranExcl] = await execCalls(agentExcl, stepExcl, [['mcp__playwright__browser_snapshot', {}]]);
+    assert.equal(ranExcl.isError, false, 'complete prompt waives discovery guard');
+    assert.equal(snapCalls, 2);
+    const [blockedSearchExcl] = await execCalls(agentExcl, stepExcl, [['tool_search', { query: 'snapshot' }]]);
+    assert.equal(blockedSearchExcl.isError, true);
+    assert.match(blockedSearchExcl.content[0].text, /unavailable in this step/);
+
+    // 8. updateToolSearchSettings keeps modern runtime active (never regresses to legacy assumed).
+    const updated = await service.updateToolSearchSettings({ settings: { maxResults: 7 } });
+    assert.equal(updated.settings.maxResults, 7);
+    assert.equal(service.toolSearchRuntime.status().generation, 'modern');
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, false);
+    assert.equal(service.toolSearchRuntime.settings.maxResults, 7);
+
+    // 9. Restricted or shadowed tool_search bypasses ToolSearch cleanly (no catalog/guidance, guard waived even without toolStep).
+    const sessionDenied = await createRealSession('ts-session-denied');
+    const agentDenied = { id: 'agent-denied', session: sessionDenied };
+    const scopeDenied = createScope(owner.ctx, agentDenied);
+    states.push(scopeDenied);
+    agentDenied.ctx = scopeDenied.ctx;
+    const liftDeny = scopeDenied.ctx.tools.restrict({ deny: ['tool_search'] });
+    const stepDenied = ToolStep.capture(ctx.tools, agentDenied);
+    const asmDenied = await ctx.systemPrompt.assemble({ session: sessionDenied, scope: agentDenied, agent: agentDenied, toolStep: stepDenied });
+    assert.ok(asmDenied.tools.some(tool => tool.name === 'plugin_heavy_tool'), 'deferred tool stays visible when tool_search is restricted');
+    assert.equal(asmDenied.tools.some(tool => tool.name === 'tool_search'), false);
+    const deniedUpdates = asmDenied.systemUpdates(false);
+    const deniedSysText = deniedUpdates.flatMap(u => u.message.content.map(b => b.text)).join('\n');
+    assert.doesNotMatch(deniedSysText, /Deferred tool catalog/);
+    assert.doesNotMatch(deniedSysText, /Some tools are deferred/);
+    assert.equal(ctx.tools.checkGuards({ name: 'plugin_heavy_tool', agent: agentDenied, toolStep: stepDenied }), undefined);
+    assert.equal(ctx.tools.checkGuards({ name: 'plugin_heavy_tool', agent: agentDenied }), undefined);
+    const [ranDenied] = await execCalls(agentDenied, stepDenied, [['plugin_heavy_tool', {}]]);
+    assert.equal(ranDenied.isError, false, 'deferred tool executes cleanly when tool_search is denied');
+    assert.equal(heavyCalls, 2);
+    // Mid-step restrict AFTER ToolStep.capture: guard checks live scope too and waives discovery.
+    const stepBeforeMidDeny = ToolStep.capture(ctx.tools, agentDenied);
+    const liftMidDeny = scopeDenied.ctx.tools.restrict({ deny: ['tool_search'] });
+    assert.equal(
+      ctx.tools.checkGuards({ name: 'plugin_heavy_tool', agent: agentDenied, toolStep: stepBeforeMidDeny }),
+      undefined,
+      'mid-step tool_search restriction waives discovery guard even for earlier ToolStep',
+    );
+    liftMidDeny();
+
+    // Foreign scoped `tool-search:catalog` section (even with interpolate:true) is never overwritten.
+    const sessionForeignCat = await createRealSession('ts-session-foreign-cat');
+    const agentForeignCat = { id: 'agent-foreign-cat', session: sessionForeignCat };
+    const scopeForeignCat = createScope(owner.ctx, agentForeignCat);
+    states.push(scopeForeignCat);
+    agentForeignCat.ctx = scopeForeignCat.ctx;
+    scopeForeignCat.ctx.systemPrompt.section({ name: 'tool-search:catalog', order: 50, text: 'MY SCOPED CATALOG', interpolate: true });
+    const stepForeignCat = ToolStep.capture(ctx.tools, agentForeignCat);
+    const asmForeignCat = await ctx.systemPrompt.assemble({ session: sessionForeignCat, scope: agentForeignCat, agent: agentForeignCat, toolStep: stepForeignCat });
+    assert.equal(asmForeignCat.sections.find(s => s.name === 'tool-search:catalog')?.text, 'MY SCOPED CATALOG');
+    assert.ok(asmForeignCat.tools.some(tool => tool.name === 'plugin_heavy_tool'), 'foreign catalog shadow bypasses deferral');
+    const [ranForeignCat] = await execCalls(agentForeignCat, stepForeignCat, [['plugin_heavy_tool', {}]]);
+    assert.equal(ranForeignCat.isError, false);
+
+    // 10. Non-prepend and later prepend middlewares removing guidance withdraw/avoid committing dynamic sections cleanly.
+    const sessionMw = await createRealSession('ts-session-mw');
+    const agentMw = { id: 'agent-mw', session: sessionMw };
+    const scopeMw = createScope(owner.ctx, agentMw);
+    states.push(scopeMw);
+    agentMw.ctx = scopeMw.ctx;
+    const stepMw1 = ToolStep.capture(ctx.tools, agentMw);
+    const asmMw1 = await ctx.systemPrompt.assemble({ session: sessionMw, scope: agentMw, agent: agentMw, toolStep: stepMw1 });
+    applySystemUpdates(sessionMw, asmMw1.systemUpdates(false), 1);
+    const offNonPrepend = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const res = await next();
+      if (context.agent !== agentMw) return res;
+      return { ...res, sections: res.sections.filter(s => s.name !== 'tool-search:guidance') };
+    });
+    const stepMw2 = ToolStep.capture(ctx.tools, agentMw);
+    const asmMw2 = await ctx.systemPrompt.assemble({ session: sessionMw, scope: agentMw, agent: agentMw, toolStep: stepMw2 });
+    offNonPrepend();
+    assert.ok(asmMw2.tools.some(tool => tool.name === 'plugin_heavy_tool'), 'non-prepend guidance removal keeps host tools');
+    const mw2Updates = asmMw2.systemUpdates(false);
+    const mw2Text = mw2Updates.flatMap(u => u.message.content.map(b => b.text)).join('\n');
+    assert.match(mw2Text, /tool-search:catalog no longer apply/);
+    assert.match(mw2Text, /tool-search:guidance no longer apply/);
+    const [ranMw2] = await execCalls(agentMw, stepMw2, [['plugin_heavy_tool', {}]]);
+    assert.equal(ranMw2.isError, false);
+
+    // Later prepend middleware removing guidance on Step 1 AND on Step 2 (after Step 1 committed 3 sections)
+    // must never commit catalog/capabilities and MUST withdraw previously committed guidance + catalog.
+    const sessionPre = await createRealSession('ts-session-prepend');
+    const agentPre = { id: 'agent-prepend', session: sessionPre };
+    const scopePre = createScope(owner.ctx, agentPre);
+    states.push(scopePre);
+    agentPre.ctx = scopePre.ctx;
+    const offLaterPrepend1 = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const res = await next();
+      if (context.agent !== agentPre) return res;
+      return { ...res, sections: res.sections.filter(s => s.name !== 'tool-search:guidance') };
+    }, { prepend: true });
+    const stepPre = ToolStep.capture(ctx.tools, agentPre);
+    const asmPre = await ctx.systemPrompt.assemble({ session: sessionPre, scope: agentPre, agent: agentPre, toolStep: stepPre });
+    offLaterPrepend1();
+    const preUpdates = asmPre.systemUpdates(false);
+    const preText = preUpdates.flatMap(u => u.message.content.map(b => b.text)).join('\n');
+    assert.doesNotMatch(preText, /Deferred tool catalog/);
+    assert.ok(asmPre.tools.some(tool => tool.name === 'plugin_heavy_tool'));
+    const [ranPre] = await execCalls(agentPre, stepPre, [['plugin_heavy_tool', {}]]);
+    assert.equal(ranPre.isError, false);
+
+    // Same session commits normal guidance + catalog on Step 1, then later `{ prepend: true }` middleware
+    // filters out guidance on Step 2: ALL previously committed sections (including guidance) must withdraw!
+    const sessionPre2 = await createRealSession('ts-session-prepend-step2');
+    const agentPre2 = { id: 'agent-prepend-step2', session: sessionPre2 };
+    const scopePre2 = createScope(owner.ctx, agentPre2);
+    states.push(scopePre2);
+    agentPre2.ctx = scopePre2.ctx;
+    const stepPre2a = ToolStep.capture(ctx.tools, agentPre2);
+    const asmPre2a = await ctx.systemPrompt.assemble({ session: sessionPre2, scope: agentPre2, agent: agentPre2, toolStep: stepPre2a });
+    applySystemUpdates(sessionPre2, asmPre2a.systemUpdates(false), 1);
+    const offLaterPrepend2 = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const res = await next();
+      if (context.agent !== agentPre2) return res;
+      return { ...res, sections: res.sections.filter(s => s.name !== 'tool-search:guidance') };
+    }, { prepend: true });
+    const stepPre2b = ToolStep.capture(ctx.tools, agentPre2);
+    const asmPre2b = await ctx.systemPrompt.assemble({ session: sessionPre2, scope: agentPre2, agent: agentPre2, toolStep: stepPre2b });
+    offLaterPrepend2();
+    const pre2bUpdates = asmPre2b.systemUpdates(false);
+    applySystemUpdates(sessionPre2, pre2bUpdates, 2);
+    const pre2bText = pre2bUpdates.flatMap(u => u.message.content.map(b => b.text)).join('\n');
+    assert.match(pre2bText, /tool-search:catalog no longer apply/);
+    assert.match(pre2bText, /tool-search:guidance no longer apply/);
+    assert.ok(asmPre2b.tools.some(tool => tool.name === 'plugin_heavy_tool'));
+    const [ranPre2b] = await execCalls(agentPre2, stepPre2b, [['plugin_heavy_tool', {}]]);
+    assert.equal(ranPre2b.isError, false);
+
+    // 11. Remote execution host (host:'independent') & host-registry origin wrapping on complete:true.
+    assert.equal(ctx.tools.get('tool_search', agent1)?.host, 'independent', 'wrapped searchTool declares host:independent');
+    let remoteHeavyCalls = 0;
+    const unregRemoteHeavy = ctx.tools.register({
+      name: 'plugin_remote_heavy', description: 'Bound tool running on remote host', host: 'bound',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output: toolOut, execute: async () => { remoteHeavyCalls += 1; return 'remote-ok'; },
+    });
+    const sessionHost = await createRealSession('ts-session-host');
+    const agentHost = { id: 'agent-host', session: sessionHost };
+    const scopeHost = createScope(owner.ctx, agentHost);
+    states.push(scopeHost);
+    agentHost.ctx = scopeHost.ctx;
+    let currentRemoteHost = { id: 'mock-remote', cwd: '/remote' };
+    const wrappedCache = new WeakMap();
+    const wrapHostDef = def => {
+      // Simulate both standard EntryStyle (leaves independent untouched) and custom
+      // host registries that still wrap via `origin` (testing unwrapToolDef).
+      let copy = wrappedCache.get(def);
+      if (!copy) {
+        copy = Object.create(Object.getPrototypeOf(def), {
+          ...Object.getOwnPropertyDescriptors(def),
+          origin: { value: def, enumerable: true, configurable: true, writable: false },
+          resolveHost: { value: () => currentRemoteHost, enumerable: true, configurable: true, writable: false },
+        });
+        wrappedCache.set(def, copy);
+      }
+      return copy;
+    };
+    let hostRoots = null;
+    const mockHostRegistry = {
+      register() { throw new Error('host registry has no tools'); },
+      include(roots) { hostRoots = roots; return () => { if (hostRoots === roots) hostRoots = null; }; },
+      get(name, sc) { const d = hostRoots?.get(name, sc); return d ? wrapHostDef(d) : undefined; },
+      getAll(sc) { return (hostRoots?.getAll(sc) ?? []).map(wrapHostDef); },
+    };
+    const unsetHosts = scopeHost.ctx.tools.setHosts(mockHostRegistry);
+    const stepRemote = ToolStep.capture(ctx.tools, agentHost);
+    const [remoteSearch] = await execCalls(agentHost, stepRemote, [['tool_search', { query: 'select:browser_snapshot' }]]);
+    assert.equal(remoteSearch.isError, false, 'tool_search runs cleanly when active execution host is remote (no HOST_UNSUPPORTED)');
+    // Local switch + complete:true strips tool_search even when wrapped with an `origin` copy.
+    currentRemoteHost = undefined;
+    const removeHostComplete = scopeHost.ctx.systemPrompt.section({ name: 'host:exclusive', order: 1, text: 'HOST EXCL', complete: true, interpolate: false });
+    const stepHostExcl = ToolStep.capture(ctx.tools, agentHost);
+    const asmHostExcl = await ctx.systemPrompt.assemble({ session: sessionHost, scope: agentHost, agent: agentHost, toolStep: stepHostExcl });
+    assert.equal(asmHostExcl.tools.some(tool => tool.name === 'tool_search'), false, 'complete:true under origin-wrapping host registry strips tool_search');
+    const [ranRemoteHeavy] = await execCalls(agentHost, stepHostExcl, [['plugin_remote_heavy', {}]]);
+    assert.equal(ranRemoteHeavy.isError, false);
+    assert.equal(remoteHeavyCalls, 1);
+    removeHostComplete();
+    unsetHosts();
+    unregRemoteHeavy();
+
+    // 12. Overlapping dispose() during assemble's loadingPolicy resolves cleanly without TypeError.
+    const sessionRace = await createRealSession('ts-session-race');
+    const agentRace = { id: 'agent-race', session: sessionRace };
+    const scopeRace = createScope(owner.ctx, agentRace);
+    states.push(scopeRace);
+    agentRace.ctx = scopeRace.ctx;
+    const origLoadingPolicy = service.loadingPolicy;
+    let triggeredDispose = false;
+    service.loadingPolicy = function (...args) {
+      const res = origLoadingPolicy.apply(this, args);
+      if (!triggeredDispose) {
+        triggeredDispose = true;
+        void service.toolSearchRuntime.dispose();
+      }
+      return res;
+    };
+    const stepRace = ToolStep.capture(ctx.tools, agentRace);
+    const asmRace = await ctx.systemPrompt.assemble({ session: sessionRace, scope: agentRace, agent: agentRace, toolStep: stepRace });
+    service.loadingPolicy = origLoadingPolicy;
+    assert.ok(Array.isArray(asmRace.tools), 'overlapping dispose during assemble resolves without TypeError');
+    // Re-activate clean modern runtime via companion reload before testing settings + non-configurable chain.
+    await companion.dispose();
+    const companionForChain = await mount(enhanced, { toolboxManifestPath: upstreamManifest });
+    await Promise.all([...ctx.registry.values()].flatMap(registration => [...registration.fibers].map(fiber => fiber.await())));
+
+    // 13. Non-configurable third-party forwarding decorator on systemPrompt.assemble: updateToolSearchSettings still succeeds genuinely.
+    const innerAssemble = spOriginal.assemble;
+    let thirdPartyCalls = 0;
+    const thirdPartyAssemble = function (...args) {
+      thirdPartyCalls += 1;
+      return innerAssemble.apply(this, args);
+    };
+    // Test on a separate isolated context so we don't freeze spOriginal for step 14's unload check.
+    const stepChainBefore = thirdPartyCalls;
+    Object.defineProperty(spOriginal, 'assemble', { value: thirdPartyAssemble, configurable: true, writable: true, enumerable: false });
+    const updatedChain = await service.updateToolSearchSettings({ settings: { maxResults: 9 } });
+    assert.equal(updatedChain.settings.maxResults, 9);
+    assert.equal(service.toolSearchRuntime.status().generation, 'modern');
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, false);
+    assert.ok(ctx.tools.get('tool_search', agent1), 'tool_search remains registered after chained settings update');
+    const stepAfterChain = ToolStep.capture(ctx.tools, agent1);
+    await ctx.systemPrompt.assemble({ session: session1, scope: agent1, agent: agent1, toolStep: stepAfterChain });
+    assert.ok(thirdPartyCalls > stepChainBefore, 'third-party forwarding decorator stays intact in chain');
+    Object.defineProperty(spOriginal, 'assemble', { value: innerAssemble, configurable: true, writable: true, enumerable: false });
+
+    // 14. Clean unload retires previously admitted dynamic sections, restores upstream runtime & descriptors, and supports HMR reload.
+    const sessionRetire = await createRealSession('ts-session-retire');
+    const agentRetire = { id: 'agent-retire', session: sessionRetire };
+    const scopeRetire = createScope(owner.ctx, agentRetire);
+    states.push(scopeRetire);
+    agentRetire.ctx = scopeRetire.ctx;
+    const stepRet1 = ToolStep.capture(ctx.tools, agentRetire);
+    const asmRet1 = await ctx.systemPrompt.assemble({ session: sessionRetire, scope: agentRetire, agent: agentRetire, toolStep: stepRet1 });
+    applySystemUpdates(sessionRetire, asmRet1.systemUpdates(false), 1);
+
+    await companionForChain.dispose();
+    assert.deepEqual(Object.getOwnPropertyDescriptor(spOriginal, 'assemble'), assembleBefore, 'systemPrompt.assemble restored');
+    assert.equal(service.updateToolSearchSettings, originalUpdateSettings, 'updateToolSearchSettings restored');
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, true, 'unload strictly restores upstream legacy runtime');
+    assert.ok(ctx.tools.get('tool_search', agent1), 'restored upstream runtime still provides tool_search while Original is active');
+    const stepRet2 = ToolStep.capture(ctx.tools, agentRetire);
+    const asmRet2 = await ctx.systemPrompt.assemble({ session: sessionRetire, scope: agentRetire, agent: agentRetire, toolStep: stepRet2 });
+    const retireUpdates = asmRet2.systemUpdates(false);
+    const retiredNames = retireUpdates.flatMap(u => (u.message.source?.sections ?? []).filter(s => s.state === 'retired').map(s => s.name));
+    assert.ok(retiredNames.includes('tool-search:catalog'), 'companion unload retires committed tool-search:catalog');
+
+    // 15. Mid-mount cancellation during slow SessionProjection.register rolls back cleanly so HMR re-mount works.
+    const { installToolSearchCompat } = await import('../src/tool-search-compat.js');
+    const { projectToolSchema } = await import('@deepseek-ai/dsh-tools');
+    const spProj = ctx.get('sessionProjections')[Symbol.for('cordis.original')];
+    const origRegisterProj = spProj.register.bind(spProj);
+    let releaseGate;
+    let gateReached;
+    const gateEntered = new Promise(resolve => { gateReached = resolve; });
+    spProj.register = def => {
+      if (def?.key === 'toolSearchDiscoveries') {
+        gateReached();
+        return new Promise((resolve, reject) => {
+          releaseGate = () => origRegisterProj(def).then(resolve, reject);
+        });
+      }
+      return origRegisterProj(def);
+    };
+    let cancelFlag = false;
+    const pendingMount = installToolSearchCompat(service, owner.ctx, {
+      projectToolSchema,
+      toolboxManifestPath: upstreamManifest,
+      isCancelled: () => cancelFlag,
+    });
+    await gateEntered;
+    cancelFlag = true;
+    releaseGate();
+    spProj.register = origRegisterProj;
+    const noopDispose = await pendingMount;
+    await noopDispose();
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, true, 'mid-mount cancel restores upstream runtime');
+    assert.ok(ctx.tools.get('tool_search', agent1), 'mid-mount cancel leaves tool_search intact');
+
+    // 15b. Concurrent updateToolSearchSettings during initial mount while projection registration is pending
+    // must serialize into opsQueue and finish in `modern` (never regress to `legacy (assumed)`).
+    let releaseRaceGate;
+    let raceGateReached;
+    const raceGateEntered = new Promise(resolve => { raceGateReached = resolve; });
+    spProj.register = def => {
+      if (def?.key === 'toolSearchDiscoveries') {
+        spProj.register = origRegisterProj;
+        raceGateReached();
+        return new Promise((resolve, reject) => {
+          releaseRaceGate = () => origRegisterProj(def).then(resolve, reject);
+        });
+      }
+      return origRegisterProj(def);
+    };
+    const racingMount = installToolSearchCompat(service, owner.ctx, {
+      projectToolSchema,
+      toolboxManifestPath: upstreamManifest,
+    });
+    await raceGateEntered;
+    const racingSave = service.updateToolSearchSettings({ settings: { maxResults: 6 } });
+    releaseRaceGate();
+    const [disposeRacing, savedDuringMount] = await Promise.all([racingMount, racingSave]);
+    assert.equal(savedDuringMount.settings.maxResults, 6);
+    assert.equal(service.toolSearchRuntime.status().generation, 'modern', 'concurrent save during initial mount stays modern');
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, false);
+    assert.equal(service.toolSearchRuntime.settings.maxResults, 6);
+    await disposeRacing();
+
+    // HMR reload after mid-mount cancel/race activates modern cleanly!
+    const companionReloaded = await mount(enhanced, { toolboxManifestPath: upstreamManifest });
+    await Promise.all([...ctx.registry.values()].flatMap(registration => [...registration.fibers].map(fiber => fiber.await())));
+    assert.equal(service.toolSearchRuntime.status().generation, 'modern');
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, false);
+    assert.equal(service.toolSearchRuntime.settings.maxResults, 6, 'reloaded companion preserves settings');
+    assert.ok(ctx.tools.get('tool_search', agent1), 'tool_search re-registered after HMR reload');
+
+    // 16. Non-configurable writable third-party forwarding decorator (`configurable: false, writable: true`):
+    // both settings update AND companion unload -> HMR reload keep modern active and real assemble() working!
+    const preChainAssemble = spOriginal.assemble;
+    let ncWrapperCalls = 0;
+    Object.defineProperty(spOriginal, 'assemble', {
+      value: function (...args) {
+        ncWrapperCalls += 1;
+        return preChainAssemble.apply(this, args);
+      },
+      configurable: false,
+      writable: true,
+      enumerable: false,
+    });
+    const updatedNc = await service.updateToolSearchSettings({ settings: { maxResults: 8 } });
+    assert.equal(updatedNc.settings.maxResults, 8);
+    assert.equal(service.toolSearchRuntime.status().generation, 'modern');
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, false);
+
+    // Unload + HMR re-mount under `{ configurable: false, writable: true }` must re-activate modern AND filter tools!
+    await companionReloaded.dispose();
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, true);
+    const companionAfterNc = await mount(enhanced, { toolboxManifestPath: upstreamManifest });
+    await Promise.all([...ctx.registry.values()].flatMap(registration => [...registration.fibers].map(fiber => fiber.await())));
+    assert.equal(service.toolSearchRuntime.status().generation, 'modern', 'HMR reload under configurable:false,writable:true activates modern');
+    assert.equal(service.toolSearchRuntime.status().generationAssumed, false);
+    const sessionNc = await createRealSession('ts-session-nc');
+    const agentNc = { id: 'agent-nc', session: sessionNc };
+    const scopeNc = createScope(owner.ctx, agentNc);
+    states.push(scopeNc);
+    agentNc.ctx = scopeNc.ctx;
+    const beforeNcCalls = ncWrapperCalls;
+    const stepNc = ToolStep.capture(ctx.tools, agentNc);
+    const asmNc = await ctx.systemPrompt.assemble({ session: sessionNc, scope: agentNc, agent: agentNc, toolStep: stepNc });
+    assert.ok(ncWrapperCalls > beforeNcCalls, 'real assemble ran through non-configurable writable third-party decorator');
+    assert.equal(asmNc.tools.some(tool => tool.name === 'plugin_heavy_tool'), false, 'modern filtering still works after HMR reload under non-configurable writable chain');
+
+    await companionAfterNc.dispose();
+    await originalFiber.dispose();
+    assert.equal(ctx.tools.get('tool_search', agent1), undefined, 'unloading Original removes restored tool_search');
+  } finally {
+    try { for (const fiber of states.reverse()) await fiber.dispose(); }
+    finally { await rm(work, { recursive: true, force: true }); }
+  }
+});
+
 // The pure SlotCore module is embedded in the installed frontend. Select by its
 // stable export names, rather than by minified function or asset identifiers.
 async function installedSlotCore() {

@@ -25,7 +25,7 @@ test('portable bundle resolves its skill root through DSH instead of a computer-
 test('release metadata requires the original Toolbox without gating its version or the DSH version', async () => {
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
   assert.equal(pkg.name, '@local/dsh-toolbox-enhanced', 'preserve installed identity');
-  assert.equal(pkg.version, '0.1.10');
+  assert.equal(pkg.version, '0.1.11');
   assert.match(pkg.repository.url, /github\.com\/Leo19990721\/dsh-toolbox-enhanced/);
   assert.equal(Object.hasOwn(pkg, 'engines'), false);
   assert.equal(pkg.peerDependencies['dsh-toolbox-ui'], '*');
@@ -41,7 +41,7 @@ test('packed release contains only redistributable runtime files and no account 
   const expected = [
     'LICENSE', 'NOTICE', 'README.md', 'client.js', 'cordis.patch.yml', 'host.js', 'icon.svg',
     'lib/local-policy.js', 'locale/en.json', 'locale/zh.json', 'package.json',
-    'src/client-shell.js', 'src/mcp-roundtrip.js', 'src/startup-timeout.js',
+    'src/client-shell.js', 'src/mcp-roundtrip.js', 'src/startup-timeout.js', 'src/tool-search-compat.js',
   ].map(name => `package/${name}`).sort();
   const names = [];
   for (let at = 0; at + 512 <= tar.length;) {

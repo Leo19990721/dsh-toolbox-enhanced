@@ -387,3 +387,132 @@ test('slot decoration restores original registrations exactly and keeps upstream
   dispose();
   assert.equal(footer.component, Footer); assert.equal(overlay.component, Overlay); assert.equal(ctx.layout.selectPanel, originalSelect); assert.equal(listeners.size, 0);
 });
+
+test('installToolSearchCompat steps aside on legacy hosts and when upstream already supports 0.3.0+', async () => {
+  const { installToolSearchCompat } = await load('tool-search-compat.js');
+  // 1. Legacy host (tools.schemas present): no-op.
+  let disposedLegacy = 0;
+  const legacyRuntime = { status: () => ({ generationAssumed: true }), dispose: () => { disposedLegacy += 1; } };
+  const legacyService = { toolSearchRuntime: legacyRuntime };
+  const legacyScope = { get: key => (key === 'tools' ? { getAll: () => [], schemas: () => [] } : undefined) };
+  const undoLegacy = await installToolSearchCompat(legacyService, legacyScope);
+  assert.equal(legacyService.toolSearchRuntime, legacyRuntime);
+  assert.equal(disposedLegacy, 0);
+  await undoLegacy();
+
+  // 2. Upstream already native modern (generationAssumed: false): no-op.
+  let disposedNative = 0;
+  const nativeRuntime = { status: () => ({ generation: 'modern', generationAssumed: false }), dispose: () => { disposedNative += 1; } };
+  const nativeService = { toolSearchRuntime: nativeRuntime };
+  const nativeScope = { get: key => (key === 'tools' ? { getAll: () => [] } : undefined) };
+  const undoNative = await installToolSearchCompat(nativeService, nativeScope);
+  assert.equal(nativeService.toolSearchRuntime, nativeRuntime);
+  assert.equal(disposedNative, 0);
+  await undoNative();
+});
+
+test('normalizeAddedSectionOrders pins deterministic dynamic orders and withdraws stale sections across hot turns and cold restarts', async () => {
+  const { normalizeAddedSectionOrders } = await load('tool-search-compat.js');
+  const base = [
+    { name: 'base', order: 10, text: 'core' },
+    { name: 'tool-search:guidance', order: 140, text: 'guidance', interpolate: false },
+  ];
+  const admitted = new WeakMap();
+
+  // Turn 1 with nothingToSearch: no dynamic sections added, no spurious empty withdrawals.
+  const emptySession = {};
+  const t1None = normalizeAddedSectionOrders(base, [{ ...base[0] }, { ...base[1], text: '' }], 'tool-search:guidance', emptySession, admitted);
+  assert.deepEqual(t1None.map(s => s.name), ['base', 'tool-search:guidance']);
+
+  // Turn 1 with only catalog (no capabilities): catalog still gets fixed order 142 (not 141).
+  const hotSession = {};
+  const onlyCatalog = normalizeAddedSectionOrders(
+    base,
+    [...base, { name: 'tool-search:catalog', text: '## Deferred\n- snap', interpolate: false }],
+    'tool-search:guidance',
+    hotSession,
+    admitted,
+  );
+  assert.equal(onlyCatalog.find(s => s.name === 'tool-search:catalog')?.order, 142);
+
+  // Turn 2 adds capabilities alongside catalog: capabilities gets 141, catalog stays 142 (no order churn).
+  const both = normalizeAddedSectionOrders(
+    base,
+    [
+      ...base,
+      { name: 'tool-search:capabilities', text: 'cap cue', interpolate: false },
+      { name: 'tool-search:catalog', text: '## Deferred\n- snap', interpolate: false },
+    ],
+    'tool-search:guidance',
+    hotSession,
+    admitted,
+  );
+  assert.equal(both.find(s => s.name === 'tool-search:capabilities')?.order, 141);
+  assert.equal(both.find(s => s.name === 'tool-search:catalog')?.order, 142);
+
+  // Turn 3 (nothingToSearch omits both): emits explicit empty withdrawals with the same orders.
+  const withdrawn = normalizeAddedSectionOrders(
+    base,
+    [{ ...base[0] }, { ...base[1], text: '' }],
+    'tool-search:guidance',
+    hotSession,
+    admitted,
+  );
+  assert.deepEqual(
+    withdrawn.filter(s => s.name.startsWith('tool-search:c')).map(s => ({ name: s.name, order: s.order, text: s.text })),
+    [
+      { name: 'tool-search:capabilities', order: 141, text: '' },
+      { name: 'tool-search:catalog', order: 142, text: '' },
+    ],
+  );
+
+  // Turn 4 (still nothingToSearch): no repeated empty withdrawals.
+  const quiet = normalizeAddedSectionOrders(
+    base,
+    [{ ...base[0] }, { ...base[1], text: '' }],
+    'tool-search:guidance',
+    hotSession,
+    admitted,
+  );
+  assert.deepEqual(quiet.map(s => s.name), ['base', 'tool-search:guidance']);
+
+  // Cold restart: fresh WeakMap, session.deriveMessages() shows previously committed catalog.
+  const coldMessages = [{
+    role: 'system',
+    content: [{ type: 'text', text: '## Deferred\n- snap' }],
+    source: {
+      kind: 'system-prompt',
+      sections: [{ name: 'tool-search:catalog', order: 142, state: 'active', contentIndex: 0 }],
+    },
+  }];
+  const coldSession = { deriveMessages: () => coldMessages };
+  const coldWithdrawn = normalizeAddedSectionOrders(
+    base,
+    [{ ...base[0] }, { ...base[1], text: '' }],
+    'tool-search:guidance',
+    coldSession,
+    new WeakMap(),
+  );
+  assert.deepEqual(
+    coldWithdrawn.filter(s => s.name === 'tool-search:catalog').map(s => ({ name: s.name, order: s.order, text: s.text })),
+    [{ name: 'tool-search:catalog', order: 142, text: '' }],
+  );
+
+  // Once withdrawn in session log, cold check stops emitting.
+  coldMessages.push({
+    role: 'system',
+    content: [{ type: 'text', text: '' }],
+    source: {
+      kind: 'system-prompt',
+      sections: [{ name: 'tool-search:catalog', order: 142, state: 'active', contentIndex: 0 }],
+    },
+  });
+  const coldSettled = normalizeAddedSectionOrders(
+    base,
+    [{ ...base[0] }, { ...base[1], text: '' }],
+    'tool-search:guidance',
+    coldSession,
+    new WeakMap(),
+  );
+  assert.equal(coldSettled.some(s => s.name === 'tool-search:catalog'), false);
+});

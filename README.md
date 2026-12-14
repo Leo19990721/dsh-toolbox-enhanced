@@ -4,9 +4,9 @@
 
 ## 安装
 
-0.1.10 在 DSH 0.2.2-rc.5、0.3.0-rc.1 的隔离 Host 上分别搭配社区原版 `dsh-toolbox-ui` 1.16.1、1.16.4 验证了服务器列表、工具详情、配置往返和客户端槽位。增强包不限制 DSH 版本，仍须满足社区原版的要求：这两个社区版本的 `engines.dsh` 均为 `>=0.2.1-rc.5 <0.3.0`。这次预发布版能加载，不代表 0.3.0 正式版也能加载。
+0.1.11 在 DSH 0.3.0-rc.1 的隔离 Host 上搭配社区原版 `dsh-toolbox-ui` 1.16.1 验证了服务器列表、工具详情、配置往返、客户端槽位以及原生工具注册表的按需 ToolSearch（0.2.2-rc.5 历史兼容与 1.12.0 基线保持原路径不变，本版未在旧版宿主上重复执行新增 0.3.0+ ToolSearch 实装用例）。增强包不限制 DSH 版本，仍须满足社区原版的要求：社区原版当前的 `engines.dsh` 为 `>=0.2.1-rc.5 <0.3.0`，预发布版可加载，正式版仍取决于原版清单。
 
-**0.3.0-rc.1 建议使用常驻工具。** 社区版的 ToolSearch 仍通过旧会话接口读取工具，按需搜索可能报告工具视图不可读，转为全量可见。需要临时保留原版偏好时，在启动 DSH 的进程环境中设置 `DSH_MCP_TOOL_SEARCH=off`，不必删除配置；原版工具箱已有 `toolLoading.mode: all-resident`（「全部常驻」）配置的，可继续使用。不要依赖 `tool_search` 才能发现关键工具。常驻会增加上下文占用，不等于授予权限；保留原有审批、工作区限制和 Windows 的会话开关。增强只适配工具箱网关的清单读取，不改全局注册表，也不模拟旧版 ToolSearch 或 PTC。
+**0.3.0-rc.1 ToolSearch 适配（0.1.11 新增）：** 当检测到 0.3.0+ 工具注册表（仅有 `tools.getAll` 而无旧版 `definitions`/`schemas`）且社区原版 ToolSearch 退化为 `legacy (assumed)` 时，增强在不拷贝原版代码、不修改全局 `ctx.tools` 或 `agent.ctx` 的前提下，将原版 `tool-search-runtime` 桥接到原生工具注册表的 `ToolStep`、`system-prompt/assemble` 与 `systemUpdates`，使 `toolLoading.mode: recommended` 及逐工具 `deferred` 策略、目录/能力提示段、`tool_search` 搜索加载（含远程执行宿主）与守卫自愈真正生效。该桥接仅针对原生工具注册表；PTC 根注册表（`dsh-tool-registry-ptc`，其公开契约仅暴露 `run_code` 而非程序绑定）会自动旁路而非按需延迟。未来社区原版原生支持 0.3.0+ 后，桥接会自动退让；需要临时回退全量常驻时，仍可设 `DSH_MCP_TOOL_SEARCH=off` 或将 `toolLoading.mode` 切回 `all-resident`。停用增强可完整恢复 `systemPrompt.assemble`、`updateToolSearchSettings`、原版 ToolSearch 运行时及原版读取逻辑，并自动退役动态提示段。
 
 工作区 MCP 沿用社区原版的连接管理和会话投射。增强对原版网关的直接读取和 RPC 调用都按宿主作用域取定义，保留定义身份，面板详情仅提供参数快照。同名项目工具不会登记为全局工具，断开一个项目不影响另一个。停用增强恢复原版读取逻辑，不会代替原版拆除它仍在持有的连接；在 0.3.0-rc.1 上，原版未适配的工具视图可能再次不可用。
 
@@ -27,7 +27,7 @@
 
 ## 开发
 
-用 Node.js 24 和 pnpm，依次运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm build`、`pnpm test`。默认测试使用锁定的原版 1.12.1；也可用 `DSH_TEST_TOOLBOX_MANIFEST` 指向其他原版版本在独立目录下的包清单，验证其 Host 和客户端能力是否仍能适配。
+用 Node.js 24 和 pnpm，依次运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm build`、`pnpm test`。便携单测使用锁定的原版 1.12.0；在 DSH 0.3.0-rc.1 上运行实装集成测试时，用 `DSH_TEST_TOOLBOX_MANIFEST` 指向已安装的社区原版 1.16.1+ 包清单。
 
 Windows 的 `pwsh -NoProfile -File scripts/pack.ps1` 会构建、测试，检查归档文件并在 `.local-install` 生成版本包和 SHA-256。加 `-InstalledRuntime` 会使用 `DSH_INSTALL_DIR` 和 `DSH_NODE_EXECUTABLE` 所指的已安装 DSH 再验证版本门禁、Host 共存和客户端槽位；测试只用项目依赖和自己创建的临时配置。它不读取或修改当前 DSH 配置，不启动浏览器。`-NodePath`、`-PnpmPath` 可显式指定已有工具。
 
