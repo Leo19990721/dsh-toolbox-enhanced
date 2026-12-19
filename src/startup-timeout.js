@@ -314,13 +314,7 @@ export function installStartupTimeout(service, ctx) {
     let touchesTimeout = prepared.hasAnyTimeout;
     if (!touchesTimeout && prepared.timeoutsByName.size > 0) {
       try {
-        const before = await readFile(file, 'utf8');
-        for (const name of prepared.timeoutsByName.keys()) {
-          if (patchHasStartupTimeout(before, name)) {
-            touchesTimeout = true;
-            break;
-          }
-        }
+        touchesTimeout = patchHasStartupTimeout(await readFile(file, 'utf8'), prepared.timeoutsByName);
       } catch {
         // Let upstream handle missing/unreadable patch file.
       }
@@ -431,25 +425,17 @@ export function installStartupTimeout(service, ctx) {
 
   // 7. Workspace preview/writes: verify registered workspace before reading; reject any change that
   // involves startupTimeoutMs before any write (no unsafe double-write); keep native path when absent.
-  decorate('previewWorkspaceImport', original => async function(payload, ...args) {
-    const prepared = prepareIncomingImport(payload?.json);
-    const wsPath = canonicalWsPath(payload?.wsPath);
-    assertRegisteredWorkspace(ctx, wsPath);
-    if (prepared.hasAnyTimeout || await workspaceHasStartupTimeout(wsPath)) {
-      throw workspaceStartupTimeoutError();
-    }
-    return original.call(this, payload, ...args);
-  });
-
-  decorate('importWorkspaceJson', original => async function(payload, ...args) {
-    const prepared = prepareIncomingImport(payload?.json);
-    const wsPath = canonicalWsPath(payload?.wsPath);
-    assertRegisteredWorkspace(ctx, wsPath);
-    if (prepared.hasAnyTimeout || await workspaceHasStartupTimeout(wsPath)) {
-      throw workspaceStartupTimeoutError();
-    }
-    return original.call(this, payload, ...args);
-  });
+  for (const method of ['previewWorkspaceImport', 'importWorkspaceJson']) {
+    decorate(method, original => async function(payload, ...args) {
+      const prepared = prepareIncomingImport(payload?.json);
+      const wsPath = canonicalWsPath(payload?.wsPath);
+      assertRegisteredWorkspace(ctx, wsPath);
+      if (prepared.hasAnyTimeout || await workspaceHasStartupTimeout(wsPath)) {
+        throw workspaceStartupTimeoutError();
+      }
+      return original.call(this, payload, ...args);
+    });
+  }
 
   for (const method of ['addWorkspaceServer', 'updateWorkspaceServer']) {
     decorate(method, original => async function(payload, ...args) {

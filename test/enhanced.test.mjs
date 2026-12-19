@@ -228,6 +228,30 @@ test('exportGlobalJson loader fallback rejects whole-container __jsExpr and prev
   } finally { dispose(); }
 });
 
+test('batch preflight parses the patch once and still protects a late timeout match', async t => {
+  const { installStartupTimeout } = await load('startup-timeout.js');
+  const { loadYaml } = await load('mcp-roundtrip.js');
+  const work = await mkdtemp(join(tmpdir(), 'dsh-toolbox-batch-'));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const patch = join(work, 'cordis.patch.yml');
+  const before = `- insert:\n    - name: '@deepseek-ai/dsh-mcp-client'\n      config: { serverName: slow, startupTimeoutMs: 60000 }\n`;
+  await writeFile(patch, before);
+  const service = { importJson: t.mock.fn(payload => payload) };
+  const upstream = service.importJson;
+  const include = { options: { id: 'include', name: 'cordis:include', config: { path: join(work, 'base.yml') } } };
+  t.after(installStartupTimeout(service, { loader: { entries: () => [include] } }));
+  const parse = t.mock.method(loadYaml(), 'parseDocument');
+  const mcpServers = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`srv${i}`, { command: 'fake' }]));
+  const ordinary = { json: { mcpServers } };
+  assert.equal(await service.importJson(ordinary), ordinary);
+  assert.equal(parse.mock.callCount(), 1);
+  await assert.rejects(service.importJson({ json: { mcpServers: { ...mcpServers, slow: { command: 'fake' } } } }),
+    { code: 'TOOLBOX_ATOMIC_WRITE_UNAVAILABLE' });
+  assert.equal(parse.mock.callCount(), 2);
+  assert.equal(upstream.mock.callCount(), 1);
+  assert.equal(await readFile(patch, 'utf8'), before);
+});
+
 test('missing patchPath, missing atomic write, missing composition API, and failed reconcile all reject without modifying original files', async () => {
   const { installStartupTimeout } = await load('startup-timeout.js');
   const {
@@ -418,6 +442,13 @@ test('normalizeAddedSectionOrders pins deterministic dynamic orders and withdraw
     { name: 'tool-search:guidance', order: 140, text: 'guidance', interpolate: false },
   ];
   const admitted = new WeakMap();
+
+  // Live placeholders (even empty) already express every withdrawal.
+  let replays = 0;
+  const session = { deriveMessages() { replays++; return []; } };
+  const complete = [...base, { name: 'tool-search:catalog', text: 'catalog' }, { name: 'tool-search:capabilities', text: '' }];
+  for (let i = 0; i < 32; i++) normalizeAddedSectionOrders(base, complete, 'tool-search:guidance', session, admitted);
+  assert.equal(replays, 0);
 
   // Turn 1 with nothingToSearch: no dynamic sections added, no spurious empty withdrawals.
   const emptySession = {};

@@ -4,6 +4,8 @@
 
 ## 安装
 
+0.1.12 优化 DSH 0.3.0-rc.4 配合社区原版 1.16.1 的兼容层。批量导入预检只解析一次配置；ToolSearch 守卫按名称实时核对当前授权，动态段完整时跳过历史回放。仅查看列表时保留参数校验，打开详情时再复制参数。启动超时保护、手动停用和原版接管策略不变。
+
 0.1.11 在 DSH 0.3.0-rc.1 的隔离 Host 上搭配社区原版 `dsh-toolbox-ui` 1.16.1 验证了服务器列表、工具详情、配置往返、客户端槽位以及原生工具注册表的按需 ToolSearch（0.2.2-rc.5 历史兼容与 1.12.0 基线保持原路径不变，本版未在旧版宿主上重复执行新增 0.3.0+ ToolSearch 实装用例）。增强包不限制 DSH 版本，仍须满足社区原版的要求：社区原版当前的 `engines.dsh` 为 `>=0.2.1-rc.5 <0.3.0`，预发布版可加载，正式版仍取决于原版清单。
 
 **0.3.0-rc.1 ToolSearch 适配（0.1.11 新增）：** 当检测到 0.3.0+ 工具注册表（仅有 `tools.getAll` 而无旧版 `definitions`/`schemas`）且社区原版 ToolSearch 退化为 `legacy (assumed)` 时，增强在不拷贝原版代码、不修改全局 `ctx.tools` 或 `agent.ctx` 的前提下，将原版 `tool-search-runtime` 桥接到原生工具注册表的 `ToolStep`、`system-prompt/assemble` 与 `systemUpdates`，使 `toolLoading.mode: recommended` 及逐工具 `deferred` 策略、目录/能力提示段、`tool_search` 搜索加载（含远程执行宿主）与守卫自愈真正生效。该桥接仅针对原生工具注册表；PTC 根注册表（`dsh-tool-registry-ptc`，其公开契约仅暴露 `run_code` 而非程序绑定）会自动旁路而非按需延迟。未来社区原版原生支持 0.3.0+ 后，桥接会自动退让；需要临时回退全量常驻时，仍可设 `DSH_MCP_TOOL_SEARCH=off` 或将 `toolLoading.mode` 切回 `all-resident`。停用增强可完整恢复 `systemPrompt.assemble`、`updateToolSearchSettings`、原版 ToolSearch 运行时及原版读取逻辑，并自动退役动态提示段。

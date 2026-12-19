@@ -389,7 +389,7 @@ export function readManagedPatchEntryIds(content) {
   return entryIds;
 }
 
-export function patchHasStartupTimeout(content, serverName) {
+export function patchHasStartupTimeout(content, serverNames) {
   const { parseDocument, isMap, isSeq } = loadYaml();
   const doc = parseDocument(content || '');
   if (doc.errors.length || !isSeq(doc.contents)) return false;
@@ -401,7 +401,8 @@ export function patchHasStartupTimeout(content, serverName) {
       if (yamlScalarText(yamlGetNode(entry, 'name', isMap)) !== MCP_PLUGIN_NAME) continue;
       const config = yamlGetNode(entry, 'config', isMap);
       if (!isMap(config)) continue;
-      if (yamlScalarText(yamlGetNode(config, 'serverName', isMap)) !== serverName) continue;
+      const name = yamlScalarText(yamlGetNode(config, 'serverName', isMap));
+      if (typeof serverNames === 'string' ? name !== serverNames : !serverNames.has(name)) continue;
       if (yamlGetNode(config, 'startupTimeoutMs', isMap) !== undefined) return true;
     }
   }

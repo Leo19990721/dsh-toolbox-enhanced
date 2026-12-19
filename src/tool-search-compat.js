@@ -71,7 +71,7 @@ function collectGlobalServerEntries(gateway) {
  */
 function committedActiveSections(session, names) {
   const active = new Set();
-  if (typeof session?.deriveMessages !== 'function') return active;
+  if (!names.length || typeof session?.deriveMessages !== 'function') return active;
   let messages;
   try { messages = session.deriveMessages(); } catch { return active; }
   if (!Array.isArray(messages)) return active;
@@ -133,20 +133,19 @@ export function normalizeAddedSectionOrders(baseSections, presentedSections, gui
   });
 
   if (session) {
-    const previouslyActive = committedActiveSections(session, DYNAMIC_SECTIONS);
     const tracked = admittedDynamic.get(session);
-    if (tracked) {
-      for (const name of tracked) previouslyActive.add(name);
-    }
     // DSH 0.3.0-rc.1 systemUpdates keeps omitted previously-admitted sections
-    // alive unless explicitly withdrawn with empty text.
-    for (const name of DYNAMIC_SECTIONS) {
-      if (previouslyActive.has(name) && !presentDynamic.has(name) && !normalized.some(s => s?.name === name)) {
+    // alive unless explicitly withdrawn with empty text. Existing placeholders
+    // already express that withdrawal, so only omitted names need log replay.
+    const missing = DYNAMIC_SECTIONS.filter(name => !normalized.some(s => s?.name === name));
+    const committed = committedActiveSections(session, missing);
+    for (const name of missing) {
+      if (tracked?.has(name) || committed.has(name)) {
         normalized.push({ name, order: orderFor(name), text: '', interpolate: false });
       }
     }
     if (presentDynamic.size > 0) {
-      admittedDynamic.set(session, new Set(presentDynamic));
+      admittedDynamic.set(session, presentDynamic);
     } else if (tracked) {
       tracked.clear();
     }
@@ -234,6 +233,7 @@ export async function installToolSearchCompat(service, scope, { projectToolSchem
    * ToolDefinition identity.
    */
   function unwrapToolDef(def) {
+    if (!def?.origin) return wrappedDefToOriginal.get(def) ?? def;
     let cur = def;
     const seen = new Set();
     while (cur && typeof cur === 'object' && !seen.has(cur)) {
@@ -246,9 +246,11 @@ export async function installToolSearchCompat(service, scope, { projectToolSchem
   }
 
   function toolSetFor(toolStep) {
-    if (!toolStep || typeof toolStep !== 'object' || !Array.isArray(toolStep.declarations)) return undefined;
+    if (!toolStep || typeof toolStep !== 'object') return undefined;
     let cached = toolSetByStep.get(toolStep);
     if (cached) return cached;
+    const declarations = toolStep.declarations;
+    if (!Array.isArray(declarations)) return undefined;
     let map;
     cached = {
       toolStep,
@@ -258,7 +260,7 @@ export async function installToolSearchCompat(service, scope, { projectToolSchem
           return new Map();
         }
         if (!map) {
-          map = new Map(toolStep.declarations.map(def => {
+          map = new Map(declarations.map(def => {
             const exposed = unwrapToolDef(def);
             return [exposed.name, exposed];
           }));
@@ -746,22 +748,15 @@ export async function installToolSearchCompat(service, scope, { projectToolSchem
       if (session) {
         const tracked = admittedDynamicBySession.get(session);
         if (tracked) tracked.clear();
-        const watchNames = guidanceEntry ? [guidanceEntry.name, ...DYNAMIC_SECTIONS] : DYNAMIC_SECTIONS;
-        const committed = committedActiveSections(session, watchNames);
-        for (const name of DYNAMIC_SECTIONS) {
-          if (ownDynamicRan.has(name) && committed.has(name) && !next.some(s => s?.name === name)) {
-            changed = true;
-            next.push({ name, order: anchorOrder + DYNAMIC_SECTION_OFFSETS[name], text: '', interpolate: false });
-          }
-        }
-        if (guidanceEntry && committed.has(guidanceEntry.name) && !next.some(s => s?.name === guidanceEntry.name)) {
+        const missing = DYNAMIC_SECTIONS.filter(name => ownDynamicRan.has(name) && !next.some(s => s?.name === name));
+        if (guidanceEntry && !next.some(s => s?.name === guidanceEntry.name)) missing.push(guidanceEntry.name);
+        const committed = committedActiveSections(session, missing);
+        for (const name of missing) {
+          if (!committed.has(name)) continue;
           changed = true;
-          next.push({
-            name: guidanceEntry.name,
-            order: guidanceEntry.order,
-            text: '',
-            interpolate: guidanceEntry.interpolate,
-          });
+          next.push(name === guidanceEntry?.name
+            ? { name, order: guidanceEntry.order, text: '', interpolate: guidanceEntry.interpolate }
+            : { name, order: anchorOrder + DYNAMIC_SECTION_OFFSETS[name], text: '', interpolate: false });
         }
       }
       return changed ? next : sections;
@@ -769,16 +764,17 @@ export async function installToolSearchCompat(service, scope, { projectToolSchem
 
     const hasAdmittedSearchTool = (execution, rawTools) => {
       if (localDisposed || registeredSearchTool === null) return false;
-      if (execution.toolStep && Array.isArray(execution.toolStep.declarations)) {
-        if (execution.toolStep.agent === undefined || execution.toolStep.agent === execution.agent) {
-          const inStep = execution.toolStep.declarations.some(def => unwrapToolDef(def) === registeredSearchTool);
-          if (!inStep) return false;
-        }
+      const { agent, toolStep } = execution;
+      const { name } = registeredSearchTool;
+      if (toolStep && (toolStep.agent === undefined || toolStep.agent === agent)) {
+        const captured = toolSetFor(toolStep);
+        if (captured && captured.view(agent).get(name) !== registeredSearchTool) return false;
       }
       // Also check live scope admission: if searchTool was restricted after ToolStep.capture,
       // DSH rejects calls to it as UNKNOWN_TOOL, so the guard must not demand it.
       try {
-        return rawTools.getAll(execution.agent).some(def => unwrapToolDef(def) === registeredSearchTool);
+        if (typeof rawTools.get === 'function') return unwrapToolDef(rawTools.get(name, agent)) === registeredSearchTool;
+        return rawTools.getAll(agent).some(def => unwrapToolDef(def) === registeredSearchTool);
       } catch {
         return false;
       }

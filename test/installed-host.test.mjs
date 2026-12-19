@@ -116,8 +116,24 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
     const gatewayGet = Object.getOwnPropertyDescriptor(service.ctx, 'get');
     const originalTools = service.tools;
     const originalWorkspaceAdd = service.addWorkspaceServer;
+    const loader = ctx.get('loader')[Symbol.for('cordis.original')];
+    const load = loader.import;
+    const projectName = 'mcp__project__example';
+    let detached = 0, validated = 0;
+    loader.import = async function (name, ...args) {
+      const mod = await load.call(this, name, ...args);
+      if (name === '@deepseek-ai/dsh-tools' && mod.projectToolSchema) return { ...mod, projectToolSchema(tool, detach) {
+        if (detach && tool.name === projectName) detached++;
+        return mod.projectToolSchema(tool, detach);
+      } };
+      if (name === '@deepseek-ai/dsh-util-values' && mod.isJsonValue) {
+        return { ...mod, isJsonValue(value) { validated++; return mod.isJsonValue(value); } };
+      }
+      return mod;
+    };
     const companion = await mount(enhanced);
     await Promise.all([...ctx.registry.values()].flatMap(registration => [...registration.fibers].map(fiber => fiber.await())));
+    loader.import = load;
     assert.equal(ctx.get('toolboxMcp')[Symbol.for('cordis.original')], service, 'one original service owner');
     assert.equal(service.updateHint, originalUpdateHint, 'original update checker untouched');
     assert.notEqual(service.update, originalUpdate, 'timeout adapter activated');
@@ -278,10 +294,7 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
 
     // Drive upstream's real agent/created, shared connection and projection code.
     // The in-memory MCP substitute registers tools, never connects or starts a process.
-    const loader = ctx.get('loader')[Symbol.for('cordis.original')];
-    const load = loader.import;
     const connections = new Map();
-    const projectName = 'mcp__project__example';
     const client = {
       name: 'fixture-project-client', inject: ['tools'],
       apply(connection, config) {
@@ -333,6 +346,22 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
       }
     }
     const [agentA, agentB] = agents;
+    if (typeof ctx.tools.setRoot === 'function') {
+      detached = validated = 0;
+      for (const gateway of [api, service]) {
+        const rows = gateway.collectAvailableTools({ wsPath: wsA, metadataOnly: true });
+        assert.deepEqual(rows.find(t => t.name === projectName), { name: projectName, description: 'A' });
+      }
+      const values = await import('@deepseek-ai/dsh-util-values').catch(() => null);
+      assert.deepEqual({ detached, validated }, values?.isJsonValue ? { detached: 0, validated: 2 } : { detached: 2, validated: 0 });
+      detached = 0;
+      const detail = api.collectAvailableTools({ wsPath: wsA }).find(t => t.name === projectName);
+      assert.notEqual(detail.parameters, connections.get('A').definition.parameters);
+      assert.equal(detached, 1, 'full reads still own a detached snapshot');
+      const dropInvalid = agentA.ctx.tools.register({ ...fixtureTool, name: 'invalid_fixture', parameters: { lost: undefined } });
+      assert.throws(() => service.collectAvailableTools({ wsPath: wsA, metadataOnly: true }), /lossless JSON/);
+      dropInvalid();
+    }
     assert.equal((await readLoading(api)).filter(name => name === projectName).length, 1, 'global management view deduplicates live project tools');
     connections.get('A').remove();
     await new Promise(resolve => setImmediate(resolve));
@@ -721,14 +750,21 @@ test(`installed 0.3.0+ Host runs adapted ToolSearch end-to-end with ${upstream.v
     assert.equal(ranDenied.isError, false, 'deferred tool executes cleanly when tool_search is denied');
     assert.equal(heavyCalls, 2);
     // Mid-step restrict AFTER ToolStep.capture: guard checks live scope too and waives discovery.
+    liftDeny();
     const stepBeforeMidDeny = ToolStep.capture(ctx.tools, agentDenied);
+    const midCheck = { name: 'plugin_heavy_tool', agent: agentDenied, toolStep: stepBeforeMidDeny };
+    assert.ok(ctx.tools.checkGuards(midCheck), 'search is reachable and discovery required before revocation');
     const liftMidDeny = scopeDenied.ctx.tools.restrict({ deny: ['tool_search'] });
     assert.equal(
-      ctx.tools.checkGuards({ name: 'plugin_heavy_tool', agent: agentDenied, toolStep: stepBeforeMidDeny }),
+      ctx.tools.checkGuards(midCheck),
       undefined,
       'mid-step tool_search restriction waives discovery guard even for earlier ToolStep',
     );
     liftMidDeny();
+    assert.ok(ctx.tools.checkGuards(midCheck), 'same step sees restoration immediately');
+    const unshadow = scopeDenied.ctx.tools.register({ ...ctx.tools.get('tool_search', agentDenied) });
+    assert.equal(ctx.tools.checkGuards(midCheck), undefined, 'a same-name replacement is not the registered search tool');
+    unshadow();
 
     // Foreign scoped `tool-search:catalog` section (even with interpolate:true) is never overwritten.
     const sessionForeignCat = await createRealSession('ts-session-foreign-cat');
@@ -848,14 +884,20 @@ test(`installed 0.3.0+ Host runs adapted ToolSearch end-to-end with ${upstream.v
       return copy;
     };
     let hostRoots = null;
+    let enumerations = 0, lookups = 0;
     const mockHostRegistry = {
       register() { throw new Error('host registry has no tools'); },
       include(roots) { hostRoots = roots; return () => { if (hostRoots === roots) hostRoots = null; }; },
-      get(name, sc) { const d = hostRoots?.get(name, sc); return d ? wrapHostDef(d) : undefined; },
-      getAll(sc) { return (hostRoots?.getAll(sc) ?? []).map(wrapHostDef); },
+      get(name, sc) { lookups++; const d = hostRoots?.get(name, sc); return d ? wrapHostDef(d) : undefined; },
+      getAll(sc) { enumerations++; return (hostRoots?.getAll(sc) ?? []).map(wrapHostDef); },
     };
     const unsetHosts = scopeHost.ctx.tools.setHosts(mockHostRegistry);
     const stepRemote = ToolStep.capture(ctx.tools, agentHost);
+    enumerations = lookups = 0;
+    for (let i = 0; i < 32; i++) {
+      assert.ok(ctx.tools.checkGuards({ name: 'plugin_heavy_tool', agent: agentHost, toolStep: stepRemote }));
+    }
+    assert.deepEqual({ enumerations, lookups }, { enumerations: 0, lookups: 32 }, 'one live scoped lookup per guard');
     const [remoteSearch] = await execCalls(agentHost, stepRemote, [['tool_search', { query: 'select:browser_snapshot' }]]);
     assert.equal(remoteSearch.isError, false, 'tool_search runs cleanly when active execution host is remote (no HOST_UNSUPPORTED)');
     // Local switch + complete:true strips tool_search even when wrapped with an `origin` copy.

@@ -29,14 +29,22 @@ export function apply(ctx, config) {
         return disposeToolSearchCompat?.();
       }, 'toolbox-enhanced: adapt ToolSearch for 0.3.0+');
       const { projectToolSchema } = await scope.loader.import('@deepseek-ai/dsh-tools');
+      let isJsonValue;
+      if (!compatCancelled && typeof service.collectAvailableTools === 'function') {
+        try { ({ isJsonValue } = await scope.loader.import('@deepseek-ai/dsh-util-values')); } catch { /* Older Host. */ }
+      }
       if (compatCancelled) return;
-      const adapt = tools => new Proxy(tools, {
+      // A traced .tools read may already have passed through internal/get.
+      const adapted = Symbol('toolbox-enhanced: adapted tools');
+      const handler = {
         get(target, property) {
+          if (property === adapted) return true;
           if (property === 'schemas') return key => target.getAll(key).map(tool => projectToolSchema(tool, true));
           if (property === 'definitions') return key => target.getAll(key);
           return Reflect.get(target, property);
         },
-      });
+      };
+      const adapt = tools => tools[adapted] ? tools : new Proxy(tools, handler);
       const gateway = service.ctx;
       scope.on('internal/get', (caller, key, _error, next) => {
         const tools = next();
@@ -69,7 +77,8 @@ export function apply(ctx, config) {
         const collect = service.collectAvailableTools;
         if (typeof collect === 'function') replace(service, 'collectAvailableTools', function (options = {}) {
           const rows = collect.call(this, options);
-          const seen = new Set(rows.map(row => row.name));
+          const { metadataOnly } = options;
+          let seen;
           for (const agent of service.liveAgents ?? []) {
             if (options.wsPath !== undefined) {
               const cwd = agent.session?.header?.cwd;
@@ -78,10 +87,14 @@ export function apply(ctx, config) {
             }
             const tools = agent.ctx?.get('tools');
             if (!tools) continue;
+            seen ??= new Set(rows.map(row => row.name));
             for (const tool of tools.getAll(agent)) {
               if (seen.has(tool.name)) continue;
-              const schema = projectToolSchema(tool, true);
-              rows.push(options.metadataOnly ? { name: schema.name, description: schema.description ?? '' } : schema);
+              // Metadata still must pass the Host's lossless JSON check. Older
+              // hosts without the validator keep the original snapshot path.
+              const schema = metadataOnly && typeof isJsonValue === 'function' && isJsonValue(tool.parameters)
+                ? tool : projectToolSchema(tool, true);
+              rows.push(metadataOnly ? { name: schema.name, description: schema.description ?? '' } : schema);
               seen.add(tool.name);
             }
           }
