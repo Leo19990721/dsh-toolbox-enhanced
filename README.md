@@ -4,19 +4,26 @@
 
 ## 安装
 
-0.1.12 优化 DSH 0.3.0-rc.4 配合社区原版 1.16.1 的兼容层。批量导入预检只解析一次配置；ToolSearch 守卫按名称实时核对当前授权，动态段完整时跳过历史回放。仅查看列表时保留参数校验，打开详情时再复制参数。启动超时保护、手动停用和原版接管策略不变。
-
-0.1.11 在 DSH 0.3.0-rc.1 的隔离 Host 上搭配社区原版 `dsh-toolbox-ui` 1.16.1 验证了服务器列表、工具详情、配置往返、客户端槽位以及原生工具注册表的按需 ToolSearch（0.2.2-rc.5 历史兼容与 1.12.0 基线保持原路径不变，本版未在旧版宿主上重复执行新增 0.3.0+ ToolSearch 实装用例）。增强包不限制 DSH 版本，仍须满足社区原版的要求：社区原版当前的 `engines.dsh` 为 `>=0.2.1-rc.5 <0.3.0`，预发布版可加载，正式版仍取决于原版清单。
-
-**0.3.0-rc.1 ToolSearch 适配（0.1.11 新增）：** 当检测到 0.3.0+ 工具注册表（仅有 `tools.getAll` 而无旧版 `definitions`/`schemas`）且社区原版 ToolSearch 退化为 `legacy (assumed)` 时，增强在不拷贝原版代码、不修改全局 `ctx.tools` 或 `agent.ctx` 的前提下，将原版 `tool-search-runtime` 桥接到原生工具注册表的 `ToolStep`、`system-prompt/assemble` 与 `systemUpdates`，使 `toolLoading.mode: recommended` 及逐工具 `deferred` 策略、目录/能力提示段、`tool_search` 搜索加载（含远程执行宿主）与守卫自愈真正生效。该桥接仅针对原生工具注册表；PTC 根注册表（`dsh-tool-registry-ptc`，其公开契约仅暴露 `run_code` 而非程序绑定）会自动旁路而非按需延迟。未来社区原版原生支持 0.3.0+ 后，桥接会自动退让；需要临时回退全量常驻时，仍可设 `DSH_MCP_TOOL_SEARCH=off` 或将 `toolLoading.mode` 切回 `all-resident`。停用增强可完整恢复 `systemPrompt.assemble`、`updateToolSearchSettings`、原版 ToolSearch 运行时及原版读取逻辑，并自动退役动态提示段。
-
-工作区 MCP 沿用社区原版的连接管理和会话投射。增强对原版网关的直接读取和 RPC 调用都按宿主作用域取定义，保留定义身份，面板详情仅提供参数快照。同名项目工具不会登记为全局工具，断开一个项目不影响另一个。停用增强恢复原版读取逻辑，不会代替原版拆除它仍在持有的连接；在 0.3.0-rc.1 上，原版未适配的工具视图可能再次不可用。
+0.1.13 在 DSH 0.3.0-rc.5 隔离宿主搭配 `dsh-toolbox-ui` 1.16.1 验证。增强包沿用原版的宿主版本要求。原版 ToolSearch 退化时，增强为原生注册表恢复按需加载，PTC 注册表保持原样。设 `DSH_MCP_TOOL_SEARCH=off` 或 `toolLoading.mode: all-resident` 可恢复全量常驻。工作区连接仍由原版管理，工具定义按作用域读取。
 
 先在 DSH 插件管理器确认社区原版已启用，再从本仓库 [Releases](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases) 下载 `.tgz`，安装该文件的绝对路径。也可直接填写 Release 的安装包下载 URL。
 
 升级时安装新版本的同名包 `@local/dsh-toolbox-enhanced`，保留各台电脑的 MCP 配置。管理器返回“需要重启”时，先结束正在执行的任务再重启 DSH。停用增强可恢复原版组件；不要同时启用旧 `@local/dsh-toolbox-native`。
 
 自定义技能根目录自动使用当前 DSH 数据目录下的 `skills/user`，不包含作者电脑路径或技能文件。安装包不携带账号、密钥、会话或 MCP 连接配置。保持既有的 `native-toolbox-user` provider 标识，方便从旧版本升级。
+
+## 中文片段检索
+
+仅 DSH 0.3.0-rc.5 的原生 `session_event_search` 启用。指定已挂载的 `session_id`，查询须含汉字且不超过 96 个 UTF-16 单元。补查只取 `current` 上真人输入、模型回复的可见文本块，保留原生授权、当前步骤边界、时间过滤、结果上限和超时。
+
+- **小会话（≤256 条事件）**：可省略两端序号。原生全文检索无结果时才补查。
+- **长会话**：必须同时指定两端序号（含首尾最多 256 条）、`surfaces: ["current"]`、`event_types` 仅选 `user/message`、`assistant/message` 中的一种或两种。例如：
+
+```json
+{"session_id":"目标会话ID","query":"中文片段","seq_from":36980,"seq_to":36999,"surfaces":["current"],"event_types":["user/message","assistant/message"]}
+```
+
+长会话按序号返回字面命中，跳过全库索引重建，标题取在线投影（缺失时 `untitled`）。超过 65,536 个可见节点、4,096 个内容块或 1,048,576 个正文单元时停止并报错。冷会话没有安全的限窗投影入口，沿用原生搜索，中文子串仍可能漏查。其他查询也沿用原生搜索，可能触发全库索引同步。
 
 ## 使用范围
 
@@ -29,7 +36,7 @@
 
 ## 开发
 
-用 Node.js 24 和 pnpm，依次运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm build`、`pnpm test`。便携单测使用锁定的原版 1.12.0；在 DSH 0.3.0-rc.1 上运行实装集成测试时，用 `DSH_TEST_TOOLBOX_MANIFEST` 指向已安装的社区原版 1.16.1+ 包清单。
+用 Node.js 24 和 pnpm，依次运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm build`、`pnpm test`。便携单测使用锁定的原版 1.12.1；实装集成测试用 `DSH_TEST_TOOLBOX_MANIFEST` 指向社区原版 1.16.1 的包清单。
 
 Windows 的 `pwsh -NoProfile -File scripts/pack.ps1` 会构建、测试，检查归档文件并在 `.local-install` 生成版本包和 SHA-256。加 `-InstalledRuntime` 会使用 `DSH_INSTALL_DIR` 和 `DSH_NODE_EXECUTABLE` 所指的已安装 DSH 再验证版本门禁、Host 共存和客户端槽位；测试只用项目依赖和自己创建的临时配置。它不读取或修改当前 DSH 配置，不启动浏览器。`-NodePath`、`-PnpmPath` 可显式指定已有工具。
 

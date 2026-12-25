@@ -3,7 +3,7 @@ import { spec } from 'node:test/reporters';
 const installed = process.argv.includes('--installed-runtime');
 if (installed) await import('./runtime-hook.mjs');
 const files = ['test/enhanced.test.mjs', 'test/release.test.mjs'];
-if (installed) files.push('test/installed-host.test.mjs');
+if (installed) files.push('test/installed-host.test.mjs', 'test/session-literal.test.mjs');
 else console.log('For installed-runtime integration, pass --installed-runtime to the installed DSH Node runtime.');
 const stream = run({ files, isolation: 'none' });
 stream.on('test:fail', () => { process.exitCode = 1; });

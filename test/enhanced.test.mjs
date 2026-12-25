@@ -8,6 +8,19 @@ import { pathToFileURL } from 'node:url';
 const root = new URL('../', import.meta.url);
 const load = name => import(new URL('../src/' + name, import.meta.url));
 
+test('literal search never loads rc.5-only modules or hooks other hosts', async () => {
+  const { installLiteralSearch } = await load('session-literal.js');
+  for (const version of ['0.3.0-rc.4', '0.3.0-rc.6', '0.3.0', undefined]) {
+    const loaded = [];
+    await installLiteralSearch({
+      effect: setup => setup(),
+      loader: { import(name) { loaded.push(name); return { getDshRuntimeVersion: () => version }; } },
+      on: () => assert.fail('unexpected hook'),
+    });
+    assert.deepEqual(loaded, ['@deepseek-ai/dsh-app-boot']);
+  }
+});
+
 test('companion ships no copied toolbox backend or UI bundle', async () => {
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
   assert.equal(pkg.name, '@local/dsh-toolbox-enhanced');
