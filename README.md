@@ -4,7 +4,7 @@
 
 ## 安装
 
-0.1.13 在 DSH 0.3.0-rc.5 隔离宿主搭配 `dsh-toolbox-ui` 1.16.1 验证。增强包沿用原版的宿主版本要求。原版 ToolSearch 退化时，增强为原生注册表恢复按需加载，PTC 注册表保持原样。设 `DSH_MCP_TOOL_SEARCH=off` 或 `toolLoading.mode: all-resident` 可恢复全量常驻。工作区连接仍由原版管理，工具定义按作用域读取。
+0.1.14 在 DSH 0.3.0-rc.5 隔离宿主搭配 `dsh-toolbox-ui` 1.16.1 验证，支持官方会话检索插件的独立查询引擎。增强包沿用原版的宿主版本要求。原版 ToolSearch 退化时，增强为原生注册表恢复按需加载，PTC 注册表保持原样。设 `DSH_MCP_TOOL_SEARCH=off` 或 `toolLoading.mode: all-resident` 可恢复全量常驻。工作区连接仍由原版管理，工具定义按作用域读取。
 
 先在 DSH 插件管理器确认社区原版已启用，再从本仓库 [Releases](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases) 下载 `.tgz`，安装该文件的绝对路径。也可直接填写 Release 的安装包下载 URL。
 

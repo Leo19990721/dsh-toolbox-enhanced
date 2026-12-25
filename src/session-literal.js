@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 const NAME = 'session_event_search';
 const ORIGINAL = Symbol.for('cordis.original');
+const original = service => service?.[ORIGINAL] ?? service;
 const MAX_WINDOW = 256;
 const MAX_NODES = 65_536;
 const isMessage = type => type === 'user/message' || type === 'assistant/message';
@@ -136,10 +137,15 @@ export async function installLiteralSearch(scope) {
     const state = calls.getStore();
     if (!state?.open || caller.fiber.runtime?.callback !== native.apply) return service;
     const { exec, session, seq } = state;
-    const engine = service[ORIGINAL] ?? service;
-    if (engine.constructor !== sqlite.SqliteSessionQueryEngine || engine.config.openAt === 'never'
-        || engine !== (scope.get('sessionQuery')?.[ORIGINAL] ?? scope.get('sessionQuery'))) return service;
+    const engine = original(service);
+    if (engine.constructor !== sqlite.SqliteSessionQueryEngine || engine.config.openAt === 'never') return service;
+    // Desktop isolates the official search tool and its SQLite engine in a
+    // child group. Check its binding, never substitute the root query engine.
+    // Only the session store may be shared across that boundary.
+    const store = original(api.sessions);
     const live = () => !disposed && state.open && calls.getStore() === state && caller.fiber.state === 2
+      && original(caller.get('sessionQuery')) === engine && original(caller.get('sessions')) === store
+      && original(engine.ctx.get('sessions')) === store
       && scope.tools.get(NAME) === exec.definition && scope.tools.get(NAME, exec.agent) === exec.definition;
     if (!live()) return service;
     return new Proxy(service, {

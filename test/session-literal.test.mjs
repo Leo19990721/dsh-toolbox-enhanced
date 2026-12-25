@@ -14,8 +14,8 @@ test('rc.5 native session event search: bounded literal fallback', { timeout: 30
   const { createScope } = await import('@deepseek-ai/dsh-scope');
   const ctx = new Context();
   ctx.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
-  const mount = async (plugin, config) => {
-    const fiber = ctx.plugin(plugin, config);
+  const mount = async (plugin, config, scope = ctx) => {
+    const fiber = scope.plugin(plugin, config);
     await fiber.inertia;
     assert.equal(fiber.state, 2, plugin.name || plugin.default?.name);
     return fiber;
@@ -31,7 +31,8 @@ test('rc.5 native session event search: bounded literal fallback', { timeout: 30
   ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'read-only' }) });
   ctx.provide('agents', { turnBoundaryOf: () => ({ lastStepStartSeq: 3 }) });
   const nativePlugin = await import('@deepseek-ai/dsh-tool-session-query');
-  const native = await mount(nativePlugin, { maxSearchResults: 1, searchTimeoutMs: 500 });
+  const nativeConfig = { maxSearchResults: 1, searchTimeoutMs: 500 };
+  let native = await mount(nativePlugin, nativeConfig);
   const detachSession = new Map();
   const sessionData = new Map();
   const makeSession = async (id, cwd) => {
@@ -160,7 +161,7 @@ test('rc.5 native session event search: bounded literal fallback', { timeout: 30
       return cut;
     }, call);
     assert.doesNotMatch(result, /中文片段/);
-    await mount(nativePlugin, { maxSearchResults: 1, searchTimeoutMs: 500 });
+    native = await mount(nativePlugin, nativeConfig);
     assert.match(await call(), /中文片段/);
   });
   await t.test('a stale cursor or detached/replaced target cannot supply a snippet', async () => {
@@ -275,6 +276,51 @@ test('rc.5 native session event search: bounded literal fallback', { timeout: 30
     }
     assert.equal(nativeSearch.mock.callCount(), 6);
     assert.equal(reads.length, 4);
+  });
+  await t.test('Desktop optional search has its own SQLite engine but shares the live session store', async t => {
+    await native.dispose();
+    const group = ctx.isolate('sessionQuery');
+    const sqlite = (await import('@deepseek-ai/dsh-session-query-sqlite')).default;
+    const provider = await mount(sqlite, { path: ':memory:', openAt: 'first-search' }, group);
+    const tool = await mount(nativePlugin, nativeConfig, group);
+    const scoped = group.get('sessionQuery')[Symbol.for('cordis.original')];
+    assert.notEqual(scoped, engine);
+    const forbidden = () => { throw new Error('unexpected native full search, title fold or root access'); };
+    const blocked = [engine, scoped].flatMap(e => ['searchEvents', 'readTitleSnapshots', '_reconcile'].map(k => t.mock.method(e, k, forbidden)));
+    const auth = t.mock.method(scoped, 'filterSessions');
+    const rootRead = t.mock.method(engine, 'observeSession', forbidden);
+    const read = t.mock.method(scoped, 'observeSession');
+    const cross = await makeSession('isolated-query-target', '/allowed');
+    try {
+      while (session.seq < 260) say(session, 'padding');
+      while (cross.seq < 260) say(cross, 'padding');
+      const msg = say(cross, phrase);
+      const window = { session_id: session.id, seq_from: 0, seq_to: 4, event_types: ['user/message'], surfaces: ['current'] };
+      assert.match(await call(window), /中文片段/);
+      assert.match(await call({ ...window, query: '当前步骤' }), /No prior event matches/);
+      assert.equal(auth.mock.callCount(), 0);
+      assert.match(await call({ ...window, session_id: cross.id, seq_from: msg.seq, seq_to: msg.seq }), /中文片段/);
+      assert.equal(auth.mock.callCount(), 1);
+      assert.equal(read.mock.callCount(), 3);
+      assert.equal(rootRead.mock.callCount(), 0);
+      for (const fn of blocked) assert.equal(fn.mock.callCount(), 0);
+      // Isolating the store as well must disable the bridge, not reveal root
+      // messages even if a caller presents an identical session id and cwd.
+      await tool.dispose();
+      const foreign = group.isolate('sessions');
+      foreign.provide('sessions', { get: () => session });
+      const otherTool = await mount(nativePlugin, nativeConfig, foreign);
+      try {
+        assert.match(await call(window), /operation failed/);
+        assert.equal(read.mock.callCount(), 3);
+        assert.equal(scoped.readTitleSnapshots.mock.callCount(), 1);
+      } finally { await otherTool.dispose(); }
+    } finally {
+      detachSession.get(cross)();
+      await tool.dispose();
+      await provider.dispose();
+      native = await mount(nativePlugin, nativeConfig);
+    }
   });
   await t.test('enhancement withdrawn mid-read is inert and releases the observation', async () => {
     let released = false;
