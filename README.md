@@ -8,6 +8,8 @@
 
 从本仓库 [Releases](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases) 下载 `.tgz` 并校验 SHA-256，通过插件管理器安装。
 
+使用社区版 2.4.2 时，打开工具箱，在工具加载设置中选择「推荐」，将 `knowledge` 组设为常驻。原版负责检索和权限，增强插件按原版对当前会话的实时判断补齐热启前旧会话的工具声明。原版未配置时沿用其既有策略，选择全量常驻时隐藏空检索入口。原版面板卸载后，侧栏快捷入口随之撤回。
+
 独立模式下，`mode: browse` 分页浏览而不加载，`query: select:工具名` 精确加载，关键词默认取前 4 项。下一步呈现完整参数；浏览不会触发目标工具。按会话保留最近检索和调用的工具（默认 16 项），冷启动后重新检索。独立模式优先使用增强插件的 `toolLoading` 和 `toolSearch`，否则启动时读取原版全局配置中的同名字段。支持 `mode`、按服务器 `groups`、按工具 `tools`、工作区 `.dsh/mcp.json` 中的 `toolLoading` 和 `maxDiscovered`、`maxResults`、`maxCatalogChars`。推荐模式下默认保留知识工具，其余 MCP 按需发现。`DSH_MCP_TOOL_SEARCH=off` 或 `toolLoading.mode: all-resident` 恢复全量常驻。
 
 升级时安装新版本的同名包 `@local/dsh-toolbox-enhanced`，保留各台电脑的 MCP 配置。管理器返回“需要重启”时，先结束正在执行的任务再重启 DSH。停用增强可恢复原版组件；不要同时启用旧 `@local/dsh-toolbox-native`。
@@ -38,7 +40,7 @@
 
 ## 开发
 
-用 Node.js 24 和 pnpm，依次运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm build`、`pnpm test`。便携单测使用锁定的原版 1.12.1；实装集成测试用 `DSH_TEST_TOOLBOX_MANIFEST` 指向社区原版 1.16.1 的包清单。
+用 Node.js 24 和 pnpm，依次运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm build`、`pnpm test`。便携单测使用锁定的原版 1.12.1；实装集成测试用 `DSH_TEST_TOOLBOX_MANIFEST` 指向旧版 1.16.1 的包清单，同时将 `DSH_TEST_NATIVE_TOOLBOX_MANIFEST` 指向已备好运行依赖的社区版 2.4.2 包清单，覆盖新版工作区、加载顺序、冷热会话检索和卸载恢复。旧版由测试直接挂载，仅用于兼容性回归，不代表宿主准许安装。
 
 Windows 的 `pwsh -NoProfile -File scripts/pack.ps1` 会构建、测试，检查归档文件并在 `.local-install` 生成版本包和 SHA-256。加 `-InstalledRuntime` 会使用 `DSH_INSTALL_DIR` 和 `DSH_NODE_EXECUTABLE` 所指的已安装 DSH 再验证版本门禁、Host 共存和客户端槽位；测试只用项目依赖和自己创建的临时配置。它不读取或修改当前 DSH 配置，不启动浏览器。`-NodePath`、`-PnpmPath` 可显式指定已有工具。
 

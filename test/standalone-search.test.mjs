@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import '../scripts/runtime-hook.mjs';
@@ -88,7 +89,7 @@ async function fixture(t, config) {
     };
     return { assembly, names: assembly.tools.map(tool => tool.name).sort(), call, lookup };
   }
-  return { ctx, start, step, plugin, calls, register };
+  return { ctx, start, step, plugin, calls, register, mount };
 }
 
 test('standalone Host: recommended defaults, discovery, session isolation, revocation and unload', async t => {
@@ -199,3 +200,104 @@ test('standalone Host: a late-loading 257-tool MCP exposes only the selected sch
   assert.deepEqual(next.names.filter(name => name.startsWith(prefix)), [last]);
   assert.equal((await next.call(last)).isError, false);
 });
+
+// Keep the actual native provider separate from the legacy compatibility suite.
+// Only connection metadata is loaded: all MCP clients are disabled fixtures.
+const nativeManifest = process.env.DSH_TEST_NATIVE_TOOLBOX_MANIFEST;
+if (nativeManifest) {
+  const pkg = JSON.parse(await readFile(nativeManifest, 'utf8'));
+  assert.equal(pkg.name, 'dsh-toolbox-ui');
+  const { evaluatePluginCompatibility } = await import('@deepseek-ai/dsh-app-boot');
+  assert.equal(evaluatePluginCompatibility(pkg), undefined, 'native Toolbox must be accepted without an exemption');
+  const { default: Original } = await import(new URL(pkg.exports['.'], pathToFileURL(nativeManifest)));
+  test(`installed native Toolbox ${pkg.version}: provider first, then companion and teardown`, async t => {
+    const { ctx, plugin, mount, start, step } = await fixture(t);
+    await plugin.dispose();
+    await ctx.loader.root.update([{ id: 'docs', name: '@deepseek-ai/dsh-mcp-client', disabled: true,
+      config: { serverName: 'tencent-docs', transport: 'stdio', command: 'fixture-never-executed' } }]);
+    await mount(Original, { toolLoading: { mode: 'recommended' } });
+    const service = ctx.get('toolboxMcp')[Symbol.for('cordis.original')];
+    const runtime = service.toolSearchRuntime;
+    await runtime.ready;
+    const prompt = ctx.get('systemPrompt')[Symbol.for('cordis.original')];
+    const originalAssembly = prompt.assemble;
+    const companion = await mount(enhanced);
+    await Promise.all([...ctx.registry.values()].flatMap(r => [...r.fibers].map(f => f.await())));
+    assert.equal(service.toolSearchRuntime, runtime, 'preserve native discovery and its policy');
+    const agent = await start('cold');
+    const first = await step(agent);
+    assert.ok(first.names.includes('tool_search'));
+    assert.equal(first.names.includes(search), false);
+    assert.equal(first.names.includes(read), false);
+    assert.equal((await first.call('tool_search', { query: 'select:sheet_read' })).isError, false);
+    assert.equal((await (await step(agent)).call(read)).isError, false);
+    await companion.dispose();
+    assert.equal(prompt.assemble, originalAssembly);
+    assert.equal(service.toolSearchRuntime, runtime);
+    assert.equal((await (await step(agent)).call(read)).isError, false);
+  });
+  for (const mode of ['recommended', 'default', 'all-resident']) {
+    test(`installed native Toolbox ${pkg.version}: ${mode}, single provider and runtime handover`, async t => {
+      const { ctx, mount, step, start, register, calls } = await fixture(t);
+      await ctx.loader.root.update(['knowledge', 'tencent-docs'].map(serverName => ({
+        id: `fixture-${serverName}`, name: '@deepseek-ai/dsh-mcp-client', disabled: true,
+        config: { serverName, transport: 'stdio', command: 'fixture-never-executed' },
+      })));
+      for (let i = 3; i <= 257; i++) register(`mcp__tencent-docs__fixture_${i}`);
+      const before = await start('existing');
+      assert.ok((await step(before)).names.includes(search));
+      const original = await mount(Original, mode === 'default' ? {} : { toolLoading: { mode, groups: { knowledge: 'resident' } } });
+      await Promise.all([...ctx.registry.values()].flatMap(r => [...r.fibers].map(f => f.await())));
+      const service = ctx.get('toolboxMcp')[Symbol.for('cordis.original')];
+      await service.toolSearchRuntime.ready;
+      assert.equal(service.toolSearchRuntime.toolName, 'tool_search');
+      assert.equal(ctx.tools.get(search), undefined);
+      const a = await start('native-a');
+      const docs = s => s.names.filter(name => name.startsWith('mcp__tencent-docs__'));
+      const first = await step(a);
+      assert.ok(first.names.includes(knowledge));
+      if (mode !== 'recommended') {
+        assert.equal(docs(first).length, 257);
+        assert.equal((await first.call(read)).isError, false);
+        assert.equal(first.names.includes('tool_search'), false, 'do not advertise a search with no deferred tools');
+        assert.doesNotMatch(JSON.stringify(first.assembly.systemUpdates(false)), /use tool_search/i);
+      } else {
+        assert.equal(docs(first).length, 0, 'deferred tools must not leak into the native prompt');
+        assert.deepEqual(first.names.filter(name => name.endsWith('tool_search') || name === search), ['tool_search']);
+        assert.equal((await first.call(read)).isError, true);
+        const result = await first.call('tool_search', { query: 'select:sheet_read' });
+        assert.equal(result.isError, false, text(result));
+        assert.match(text(result), /sheet_read/);
+        const next = await step(a);
+        assert.deepEqual(docs(next), [read]);
+        assert.equal((await next.call(read)).isError, false);
+        assert.deepEqual(calls, [[a.id, read]]);
+        assert.equal(docs(await step(await start('native-b'))).length, 0);
+        const live = await step(before);
+        assert.equal(docs(live).length, 0, 'hot activation must not disclose the entire catalog to earlier sessions');
+        assert.deepEqual(live.names.filter(name => name.endsWith('tool_search') || name === search), ['tool_search']);
+        assert.equal((await live.call(edit)).isError, true, 'discovery still required in the pre-existing session');
+        const found = await live.call('tool_search', { query: 'select:sheet_edit' });
+        assert.equal(found.isError, false, text(found));
+        const active = await step(before);
+        assert.deepEqual(docs(active), [edit]);
+        assert.equal((await active.call(edit)).isError, false);
+        const revoke = before.ctx.tools.restrict({ deny: [edit] });
+        assert.equal((await active.call(edit)).isError, true);
+        assert.equal(docs(await step(before)).length, 0, 'upstream discovery cannot override a restriction');
+        revoke();
+      }
+      await original.dispose();
+      await new Promise(resolve => setImmediate(resolve));
+      for (const agent of [a, before]) {
+        const back = await step(agent);
+        assert.deepEqual(back.names.filter(name => name.endsWith('tool_search') || name === search), [search]);
+        assert.equal(docs(back).length, 0);
+        await back.lookup({ query: 'select:sheet_edit' });
+        const selected = await step(agent);
+        assert.deepEqual(docs(selected), [edit]);
+        assert.equal((await selected.call(edit)).isError, false);
+      }
+    });
+  }
+}

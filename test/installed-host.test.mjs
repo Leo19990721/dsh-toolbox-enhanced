@@ -42,7 +42,13 @@ test('installed DSH imposes no version gate for the enhancement and keeps the up
   assert.equal(upstreamIssue?.exempted, false, `upstream ${pinned.version} retains its own requirement`);
 });
 
-test(`installed Host runs original toolbox ${upstream.version} and the companion on an isolated fixture`, { timeout: 15_000 }, async () => {
+const providers = [{ upstream, upstreamRoot, native: false }];
+if (process.env.DSH_TEST_NATIVE_TOOLBOX_MANIFEST) {
+  const url = pathToFileURL(process.env.DSH_TEST_NATIVE_TOOLBOX_MANIFEST);
+  providers.push({ upstream: JSON.parse(await readFile(url, 'utf8')), upstreamRoot: url, native: true });
+}
+for (const { upstream, upstreamRoot, native } of providers)
+test(`installed Host runs original toolbox ${upstream.version} and the companion on an isolated fixture`, { timeout: 25_000 }, async () => {
   const { Context } = await import('@deepseek-ai/cordis');
   const { Loader } = await import('@deepseek-ai/cordis-plugin-loader');
   const { default: Tools } = await import('@deepseek-ai/dsh-tools');
@@ -92,7 +98,10 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
     await mkdir(wsA, { recursive: true });
     await mkdir(wsB, { recursive: true });
     await writeFile(patch, before, { flag: 'wx' });
-    ctx.provide('workspaceRegistry', { list: () => [{ path: wsA, title: 'ws-a' }, { path: wsB, title: 'ws-b' }] });
+    ctx.provide('workspaceRegistry', native ? {
+      list: () => [{ defaultEnvironmentId: 'a', title: 'ws-a' }, { defaultEnvironmentId: 'b', title: 'ws-b' }],
+      environments: { mainDirectory: id => ({ a: wsA, b: wsB })[id] },
+    } : { list: () => [{ path: wsA, title: 'ws-a' }, { path: wsB, title: 'ws-b' }] });
     await mount(Loader);
     // These real Loader entries stay disabled: no MCP process, connection or profile boot.
     await ctx.loader.root.update([
@@ -171,7 +180,9 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
       const agent = {};
       const hidden = createScope(ctx, agent);
       const release = hidden.ctx.get('tools').restrict({ deny: [fixtureTool.name] });
-      assert.ok(!service.ctx.tools.schemas(agent).some(tool => tool.name === fixtureTool.name));
+      if (native) assert.equal(service.ctx.tools.schemas, undefined, 'no legacy shim on the native gateway');
+      const visible = native ? service.ctx.tools.getAll(agent) : service.ctx.tools.schemas(agent);
+      assert.ok(!visible.some(tool => tool.name === fixtureTool.name));
       release();
       await hidden.dispose();
     }
@@ -312,6 +323,18 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
       },
     };
     const mcpUrl = pathToFileURL(resolve.resolve('@deepseek-ai/dsh-mcp-client')).href;
+    if (native) {
+      const { McpClientHost } = await import('@deepseek-ai/dsh-mcp-client');
+      client.McpClientHost = class extends McpClientHost {
+        mount(config) {
+          const fiber = this.ctx.plugin(client, config);
+          return {
+            ready: fiber.await().then(() => ({ current: () => ({ state: 'connected', toolCount: 1 }) })),
+            async dispose() { await fiber.dispose(); return { closeConfirmed: true }; },
+          };
+        }
+      };
+    }
     loader.import = async function (name, ...args) {
       if (name === '@deepseek-ai/dsh-mcp-client' || String(name) === mcpUrl) return client;
       return load.call(this, name, ...args);
@@ -353,7 +376,7 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
       }
     }
     const [agentA, agentB] = agents;
-    if (typeof ctx.tools.setRoot === 'function') {
+    if (!native && typeof ctx.tools.setRoot === 'function') {
       detached = validated = 0;
       for (const gateway of [api, service]) {
         const rows = gateway.collectAvailableTools({ wsPath: wsA, metadataOnly: true });
@@ -1155,6 +1178,7 @@ async function registeredFactory(url, id, React) {
   });
 }
 
+for (const { upstream, upstreamRoot } of providers)
 test(`installed frontend SlotCore decorates actual toolbox ${upstream.version} registrations and restores them`, async () => {
   const Core = await installedSlotCore();
   const React = createRequire(process.env.DSH_TEST_REACT_ANCHOR || import.meta.url)('react');
@@ -1185,6 +1209,16 @@ test(`installed frontend SlotCore decorates actual toolbox ${upstream.version} r
     slots, get: () => undefined,
     remote: { async $mount(contract) { mounts.push(contract); return () => mounts.pop(); } },
   };
+  const local = { slots, layout, get: () => locale, effect: run => effects.push(run()) };
+  const early = companion.apply(local);
+  assert.equal(core.entries('sidebar.panellist').length, 0, 'no empty panel shortcut before provider activation');
+  const release = core.register({ name: 'shell.overlay', id: 'mcp-fab' }, () => null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(core.entries('sidebar.panellist').length, 1, 'hot activation creates a single shortcut');
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(core.entries('sidebar.panellist').length, 0, 'provider removal withdraws the shortcut');
+  early();
   const restoreOriginal = await original.apply(upstreamContext);
   try {
     const [footer] = core.entries('sidebar.footer.action');
@@ -1193,7 +1227,7 @@ test(`installed frontend SlotCore decorates actual toolbox ${upstream.version} r
     assert.equal(overlay.options.id, 'mcp-fab');
     assert.ok(mounts[0].descriptors.some(row => row.namespace === 'toolboxMcp'));
     const originals = [footer.component, overlay.component];
-    const removeEnhanced = companion.apply({ slots, layout, get: () => locale, effect: run => effects.push(run()) });
+    const removeEnhanced = companion.apply(local);
     try {
       assert.notEqual(footer.component, originals[0]);
       assert.notEqual(overlay.component, originals[1]);

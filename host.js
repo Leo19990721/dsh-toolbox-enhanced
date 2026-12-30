@@ -3,7 +3,7 @@ import { toolDenial, sideEffectApprovalReason } from './lib/local-policy.js';
 import { installStartupTimeout } from './src/startup-timeout.js';
 import { installToolSearchCompat } from './src/tool-search-compat.js';
 import { installLiteralSearch } from './src/session-literal.js';
-import { installIndependentSearch } from './src/standalone-search.js';
+import { installIndependentSearch, installNativePresentation } from './src/standalone-search.js';
 export const name = 'toolbox-enhanced';
 export const inject = ['tools', 'sandboxPolicy'];
 export function apply(ctx, config) {
@@ -22,6 +22,12 @@ export function apply(ctx, config) {
   ctx.inject(['toolboxMcp', 'loader'], async scope => {
     const service = scope.get('toolboxMcp')[Symbol.for('cordis.original')];
     scope.effect(() => installStartupTimeout(service, scope), 'toolbox-enhanced: protect startup timeout');
+    // The registry-aware gateway owns discovery, visibility and tool inventory.
+    // Never inject legacy registry methods into its feature detection.
+    if (typeof service.toolSearchRuntime?.nativeDeferralFor === 'function') {
+      scope.effect(() => installNativePresentation(scope, service), 'toolbox-enhanced: align native declarations');
+      return;
+    }
     // Toolbox 1.16 still reads ctx.tools.schemas() in list/status/tools and
     // workspace excludes. Adapt only this gateway's property reads, including
     // Cordis calls traced to its definition site. Never modify the Host registry.

@@ -1,5 +1,5 @@
 import { readFile, stat } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   MCP_PLUGIN_NAME,
@@ -59,7 +59,13 @@ function registeredWorkspacePaths(ctx) {
   } catch (error) {
     throw new Error(`读取工作区注册表失败，无法确认目标工作区：${error?.message ?? error}`);
   }
-  return records.map(record => canonicalWsPath(String(record?.path ?? ''))).filter(Boolean);
+  return records.map(record => {
+    if (!record || typeof record !== 'object') return '';
+    // With an environment, the former path is not an authorization source.
+    const directory = 'defaultEnvironmentId' in record
+      ? registry.environments?.mainDirectory?.(record.defaultEnvironmentId) : record.path;
+    return typeof directory === 'string' && isAbsolute(directory) ? canonicalWsPath(directory) : '';
+  }).filter(Boolean);
 }
 
 function assertRegisteredWorkspace(ctx, wsPath) {

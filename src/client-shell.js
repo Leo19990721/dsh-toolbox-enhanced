@@ -95,7 +95,22 @@ export function installClient(ctx, React, css, t) {
   const select = function(id, ...args) { if (id === PANEL && open) { open(); return; } return originalSelect.call(this, id, ...args); };
   ctx.layout.selectPanel = select;
   disposers.push(() => { if (ctx.layout.selectPanel === select) ctx.layout.selectPanel = originalSelect; });
-  disposers.push(ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL, order: 1, label: () => t('sidebarLabel') }, Icon)));
+  // A disabled, refused or yielding Toolbox has no panel to open. Follow the
+  // actual overlay registration through installs, HMR and service removal.
+  disposers.push(ctx.slots.inject('sidebar.panellist', () => ctx.slots.inject('shell.overlay', () => {
+    let panel, unregister;
+    const sync = () => {
+      const current = ctx.slots.entries('shell.overlay').find(entry => entry.options.id === 'mcp-fab' && typeof entry.component === 'function');
+      if (panel === current) return;
+      open = undefined;
+      panel = current;
+      unregister?.();
+      unregister = panel ? ctx.slots.register({ name: 'sidebar.panellist', id: PANEL, order: 1, label: () => t('sidebarLabel') }, Icon) : undefined;
+    };
+    sync();
+    const unsubscribe = ctx.slots.subscribe('shell.overlay', sync);
+    return () => { unsubscribe(); unregister?.(); open = undefined; };
+  })));
   disposers.push(ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id: PACKAGE + '/style' }, () => h('style', { 'data-plugin': PACKAGE }, css))));
   return () => {
     if (disposed) return; disposed = true;

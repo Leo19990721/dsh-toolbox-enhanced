@@ -102,6 +102,44 @@ function rank(rows, args) {
   return matches.sort((a,b) => b.score-a.score || a.row.name.localeCompare(b.row.name)).map(m => m.row);
 }
 
+// The native provider applies restrictions during agent/created. Existing
+// agents miss that event on hot activation. Follow its live decisions only;
+// never add a declaration or change how the provider searches or executes.
+export function installNativePresentation(scope, service) {
+  const prompt = scope.get('systemPrompt');
+  const target = prompt?.[ORIGINAL] ?? prompt;
+  if (typeof target?.assemble !== 'function') return;
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'assemble');
+  if (descriptor && !descriptor.configurable && !descriptor.writable) return;
+  const original = target.assemble;
+  let active = true;
+  async function assemble(context = {}) {
+    const result = await original.call(this, context);
+    const { agent, toolStep } = context;
+    if (!active || !agent || toolStep?.agent !== agent || (context.scope && context.scope !== agent)
+        || !Array.isArray(result.tools)) return result;
+    const runtime = service.toolSearchRuntime;
+    const name = runtime?.toolName;
+    if (!name || !result.tools.some(tool => tool.name === name)) return result;
+    const registry = scope.get('tools');
+    const entry = registry.getRegistration?.(name) ?? registry.get(name);
+    const current = registry.get(name, agent);
+    if (!entry || !owns(current, entry) || !toolStep.declares(current)) return result;
+    const state = runtime.nativeDeferralFor?.(agent);
+    if (state?.mode !== 'native' || !(state.deferred instanceof Set)) return result;
+    const omit = state.entryUnavailable || !state.deferred.size || result.sections?.some(section => section.complete);
+    return { ...result, tools: result.tools.filter(tool => omit ? tool.name !== name : !state.deferred.has(tool.name)) };
+  }
+  Object.defineProperty(target, 'assemble', descriptor && !descriptor.configurable ? { value: assemble }
+    : { value: assemble, configurable: true, writable: true, enumerable: descriptor?.enumerable ?? false });
+  return () => {
+    active = false;
+    if (target.assemble !== assemble) return;
+    if (descriptor) Object.defineProperty(target, 'assemble', descriptor);
+    else delete target.assemble;
+  };
+}
+
 function mount(scope, config) {
   const prompt = scope.get('systemPrompt');
   const target = prompt?.[ORIGINAL] ?? prompt;

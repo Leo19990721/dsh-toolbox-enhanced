@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-toolbox-enhanced",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "private": true,
   "description": "Toolbox Enhanced：独立按需加载工具，配合社区工具箱提供原生界面和本机适配。",
   "main": "host.js",
