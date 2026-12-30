@@ -1,1 +1,1 @@
-{"meta":{"title":"Toolbox Enhanced","description":"配合社区原版 dsh-toolbox-ui 使用，提供原生样式、上方侧栏入口、启动超时导出和原有权限规则。带 startupTimeoutMs 的连接暂时拒绝在工具箱中编辑，并提示改用 DSH 原生配置编辑；拒绝时不保存任何修改。其余管理和检查更新由原版负责，停用增强恢复原版界面。"}}
+{"meta":{"title":"Toolbox Enhanced","description":"独立按需加载工具，保留本机权限规则。社区工具箱可用时使用其管理界面、检索和设置，提供原生样式及启动超时导出。带 startupTimeoutMs 的连接请用 DSH 原生配置编辑。"}}

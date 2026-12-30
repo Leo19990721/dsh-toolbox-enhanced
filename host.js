@@ -3,10 +3,12 @@ import { toolDenial, sideEffectApprovalReason } from './lib/local-policy.js';
 import { installStartupTimeout } from './src/startup-timeout.js';
 import { installToolSearchCompat } from './src/tool-search-compat.js';
 import { installLiteralSearch } from './src/session-literal.js';
+import { installIndependentSearch } from './src/standalone-search.js';
 export const name = 'toolbox-enhanced';
 export const inject = ['tools', 'sandboxPolicy'];
 export function apply(ctx, config) {
   ctx.inject(['loader', 'tools', 'sessions', 'sessionQuery'], installLiteralSearch);
+  ctx.inject(['loader', 'tools', 'systemPrompt'], scope => installIndependentSearch(scope, config));
   ctx.tools.guard(exec => toolDenial(exec.name, ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode, exec.arguments ?? {}));
   ctx.on('tools/pre-execute', async (exec, next) => {
     const mode = ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode;

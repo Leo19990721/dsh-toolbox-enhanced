@@ -22,14 +22,14 @@ test('portable bundle resolves its skill root through DSH instead of a computer-
   }
 });
 
-test('release metadata requires the original Toolbox without gating its version or the DSH version', async () => {
+test('original Toolbox is optional; its client decorator keeps the upstream load order', async () => {
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
   assert.equal(pkg.name, '@local/dsh-toolbox-enhanced', 'preserve installed identity');
-  assert.equal(pkg.version, '0.1.14');
+  assert.equal(pkg.version, '0.1.15');
   assert.match(pkg.repository.url, /github\.com\/Leo19990721\/dsh-toolbox-enhanced/);
   assert.equal(Object.hasOwn(pkg, 'engines'), false);
   assert.equal(pkg.peerDependencies['dsh-toolbox-ui'], '*');
-  assert.notEqual(pkg.peerDependenciesMeta?.['dsh-toolbox-ui']?.optional, true);
+  assert.equal(pkg.peerDependenciesMeta?.['dsh-toolbox-ui']?.optional, true);
   assert.ok(pkg.dsh.client.inject.includes('dsh-toolbox-ui'));
   assert.equal(pkg.private, true, 'release the .tgz through GitHub, not npm');
   for (const file of ['README.md', 'NOTICE', 'host.js', 'scripts/pack.ps1']) assert.doesNotMatch(await readFile(new URL(file, root), 'utf8'), /[CE]:[\\/](?:Users|Personal|AI)/);
@@ -41,7 +41,7 @@ test('packed release contains only redistributable runtime files and no account 
   const expected = [
     'LICENSE', 'NOTICE', 'README.md', 'client.js', 'cordis.patch.yml', 'host.js', 'icon.svg',
     'lib/local-policy.js', 'locale/en.json', 'locale/zh.json', 'package.json',
-    'src/client-shell.js', 'src/mcp-roundtrip.js', 'src/session-literal.js', 'src/startup-timeout.js', 'src/tool-search-compat.js',
+    'src/client-shell.js', 'src/mcp-roundtrip.js', 'src/session-literal.js', 'src/startup-timeout.js', 'src/tool-search-compat.js', 'src/standalone-search.js',
   ].map(name => `package/${name}`).sort();
   const names = [];
   for (let at = 0; at + 512 <= tar.length;) {
@@ -57,7 +57,7 @@ test('packed release contains only redistributable runtime files and no account 
     if (name === 'package/package.json') {
       const packed = JSON.parse(body);
       const source = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
-      for (const key of ['name', 'version', 'private', 'engines', 'peerDependencies', 'dsh', 'exports', 'license']) assert.deepEqual(packed[key], source[key], key);
+      for (const key of ['name', 'version', 'private', 'engines', 'peerDependencies', 'peerDependenciesMeta', 'dsh', 'exports', 'license']) assert.deepEqual(packed[key], source[key], key);
       assert.ok(!['preinstall', 'install', 'postinstall', 'prepare'].some(key => packed.scripts?.[key] !== undefined));
     } else {
       assert.deepEqual(body, await readFile(new URL(name.slice('package/'.length), root)), `archive bytes: ${name}`);

@@ -1,12 +1,14 @@
 # Toolbox Enhanced
 
-配合社区原版 [dsh-toolbox-ui](https://github.com/Imzl-zl/dsh-toolbox-ui) 使用的独立增强插件。原版负责 MCP、技能、工具管理和检查更新；本插件保留设置页风格、上方侧栏的「工具箱」（英文界面为「Toolbox」）入口、既有 MCP 启动超时和工具权限规则。
+在 DSH 原生工具注册表中按需加载工具。社区版 [dsh-toolbox-ui](https://github.com/Imzl-zl/dsh-toolbox-ui) 可选；其管理界面和检索服务就绪时，增强插件沿用原版服务、原生样式和既有权限规则。
 
 ## 安装
 
-0.1.14 在 DSH 0.3.0-rc.5 隔离宿主搭配 `dsh-toolbox-ui` 1.16.1 验证，支持官方会话检索插件的独立查询引擎。增强包沿用原版的宿主版本要求。原版 ToolSearch 退化时，增强为原生注册表恢复按需加载，PTC 注册表保持原样。设 `DSH_MCP_TOOL_SEARCH=off` 或 `toolLoading.mode: all-resident` 可恢复全量常驻。工作区连接仍由原版管理，工具定义按作用域读取。
+社区版未安装、停用或被宿主拒载时，增强插件在支持 ToolStep 的原生工具模式下独立提供 `toolbox_search`。仅检索宿主已注册且当前会话可见的工具；连接管理、项目服务器挂载和设置页仍由原版提供。原版服务恢复时自动交还给 `tool_search`。PTC 和独占提示维持宿主行为。不会变更第三方版本声明或授予版本豁免。
 
-先在 DSH 插件管理器确认社区原版已启用，再从本仓库 [Releases](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases) 下载 `.tgz`，安装该文件的绝对路径。也可直接填写 Release 的安装包下载 URL。
+从本仓库 [Releases](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases) 下载 `.tgz` 并校验 SHA-256，通过插件管理器安装。
+
+独立模式下，`mode: browse` 分页浏览而不加载，`query: select:工具名` 精确加载，关键词默认取前 4 项。下一步呈现完整参数；浏览不会触发目标工具。按会话保留最近检索和调用的工具（默认 16 项），冷启动后重新检索。独立模式优先使用增强插件的 `toolLoading` 和 `toolSearch`，否则启动时读取原版全局配置中的同名字段。支持 `mode`、按服务器 `groups`、按工具 `tools`、工作区 `.dsh/mcp.json` 中的 `toolLoading` 和 `maxDiscovered`、`maxResults`、`maxCatalogChars`。推荐模式下默认保留知识工具，其余 MCP 按需发现。`DSH_MCP_TOOL_SEARCH=off` 或 `toolLoading.mode: all-resident` 恢复全量常驻。
 
 升级时安装新版本的同名包 `@local/dsh-toolbox-enhanced`，保留各台电脑的 MCP 配置。管理器返回“需要重启”时，先结束正在执行的任务再重启 DSH。停用增强可恢复原版组件；不要同时启用旧 `@local/dsh-toolbox-native`。
 
@@ -39,6 +41,8 @@
 用 Node.js 24 和 pnpm，依次运行 `pnpm install --frozen-lockfile --ignore-scripts`、`pnpm build`、`pnpm test`。便携单测使用锁定的原版 1.12.1；实装集成测试用 `DSH_TEST_TOOLBOX_MANIFEST` 指向社区原版 1.16.1 的包清单。
 
 Windows 的 `pwsh -NoProfile -File scripts/pack.ps1` 会构建、测试，检查归档文件并在 `.local-install` 生成版本包和 SHA-256。加 `-InstalledRuntime` 会使用 `DSH_INSTALL_DIR` 和 `DSH_NODE_EXECUTABLE` 所指的已安装 DSH 再验证版本门禁、Host 共存和客户端槽位；测试只用项目依赖和自己创建的临时配置。它不读取或修改当前 DSH 配置，不启动浏览器。`-NodePath`、`-PnpmPath` 可显式指定已有工具。
+
+升级验收：在已安装宿主的 Node 模式运行 `scripts/search-evidence.mjs <session.v4.jsonl.zstd> [服务名]`，按实际请求头核对工具数、指定服务常驻数和本地估算。对无检索入口的全量请求还会按本机策略做内存回放，验证按名取回一个定义。脚本仅输出汇总，不导出请求内容。再用当前会话检索一个已许可的工具，检查下一步参数和执行权限。
 
 正式发布在本仓库 GitHub Releases 附上 `.tgz` 和校验文件，通过 DSH 插件管理器安装。
 

@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-toolbox-enhanced",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "private": true,
-  "description": "Toolbox Enhanced：社区原版负责功能和更新，本插件只增加原生界面、侧栏入口及本机适配。",
+  "description": "Toolbox Enhanced：独立按需加载工具，配合社区工具箱提供原生界面和本机适配。",
   "main": "host.js",
   "repository": {
     "type": "git",
@@ -40,6 +40,9 @@
   ],
   "peerDependencies": {
     "dsh-toolbox-ui": "*"
+  },
+  "peerDependenciesMeta": {
+    "dsh-toolbox-ui": { "optional": true }
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",

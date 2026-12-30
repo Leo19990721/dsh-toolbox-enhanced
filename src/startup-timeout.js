@@ -32,7 +32,7 @@ function rootContextOf(ctx) {
   return ctx?.[CORDIS_ROOT] ?? ctx?.root ?? ctx;
 }
 
-function patchPath(ctx) {
+export function patchPath(ctx) {
   const entry = [...(ctx?.loader?.entries?.() ?? [])].find(
     candidate => candidate?.options?.id === ROOT_INCLUDE_ID && candidate?.options?.name === 'cordis:include',
   );

@@ -22,7 +22,14 @@ test('installed DSH imposes no version gate for the enhancement and keeps the up
   const installed = JSON.parse(await readFile(join(process.env.DSH_INSTALL_DIR, 'package.json'), 'utf8'));
   assert.equal(getDshRuntimeVersion(), installed.version);
   assert.equal(evaluatePluginCompatibility(manifest), undefined, `installed DSH ${installed.version}`);
-  assert.equal(evaluatePluginCompatibility(upstream), undefined, `upstream ${upstream.version} on DSH ${installed.version}`);
+  const verdict = evaluatePluginCompatibility(upstream);
+  if (verdict) {
+    assert.equal(verdict.name, upstream.name);
+    assert.equal(verdict.version, upstream.version);
+    assert.equal(verdict.runtimeVersion, installed.version);
+    assert.equal(verdict.exempted, false, 'upstream refusal is independent of the companion');
+    assert.equal(manifest.peerDependenciesMeta[upstream.name].optional, true);
+  }
   for (const version of [
     '0.2.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.5', '0.2.2', '0.2.9-rc.1', '0.2.9',
     '0.3.0-0', '0.3.0-rc.1', '0.3.0', '0.4.0-beta.1', '1.0.0', '2.0.0-rc.1',
@@ -555,6 +562,19 @@ test(`installed 0.3.0+ Host runs adapted ToolSearch end-to-end with ${upstream.v
     const spOriginal = ctx.get('systemPrompt')[Symbol.for('cordis.original')];
     const assembleBefore = Object.getOwnPropertyDescriptor(spOriginal, 'assemble');
 
+    // Simulate a returning provider: the companion had been the only plugin.
+    const solo = await mount(enhanced, { toolboxManifestPath: upstreamManifest });
+    await Promise.all([...ctx.registry.values()].flatMap(r => [...r.fibers].map(f => f.await())));
+    assert.ok(ctx.tools.get('toolbox_search'));
+    const returning = await mount(Original, {toolLoading:{mode:'recommended'}});
+    await Promise.all([...ctx.registry.values()].flatMap(r => [...r.fibers].map(f => f.await())));
+    assert.equal(ctx.tools.get('toolbox_search'), undefined);
+    assert.ok(ctx.tools.get('tool_search'));
+    await returning.dispose();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(ctx.tools.get('toolbox_search'), 'independent search resumes on upstream unload');
+    await solo.dispose();
+    assert.equal(ctx.tools.get('toolbox_search'), undefined);
     const originalFiber = await mount(Original, {
       toolLoading: {
         mode: 'recommended',
