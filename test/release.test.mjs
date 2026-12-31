@@ -25,7 +25,7 @@ test('portable bundle resolves its skill root through DSH instead of a computer-
 test('original Toolbox is optional; its client decorator keeps the upstream load order', async () => {
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
   assert.equal(pkg.name, '@local/dsh-toolbox-enhanced', 'preserve installed identity');
-  assert.equal(pkg.version, '0.1.16');
+  assert.equal(pkg.version, '0.1.17');
   assert.match(pkg.repository.url, /github\.com\/Leo19990721\/dsh-toolbox-enhanced/);
   assert.equal(Object.hasOwn(pkg, 'engines'), false);
   assert.equal(pkg.peerDependencies['dsh-toolbox-ui'], '*');
@@ -54,6 +54,10 @@ test('packed release contains only redistributable runtime files and no account 
     const body = tar.subarray(at + 512, at + 512 + size);
     const isPrivateContent = /[A-Z]:[\\/](?:Users|Personal|AI|个人|公司)\b|(?:^|\n)\s*(?:api[_-]?key|access[_-]?token|password|client[_-]?secret)\s*[:=]\s*["']?[^\n"']{10,}|-----BEGIN (?:\w+ )*PRIVATE KEY-----/i;
     assert.equal(isPrivateContent.test(body.toString('utf8')), false, `possible private content in ${name}`);
+    assert.doesNotMatch(body.toString('utf8'), /knowledge|example-service|example-catalog|本机权限规则|本机适配|local tool policy/i, `site-specific defaults in ${name}`);
+    if (name === 'package/lib/local-policy.js') {
+      assert.deepEqual([...body.toString().matchAll(/mcp__([\w-]+)__/g)].map(m => m[1]), ['playwright', 'playwright-chrome']);
+    }
     if (name === 'package/package.json') {
       const packed = JSON.parse(body);
       const source = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));

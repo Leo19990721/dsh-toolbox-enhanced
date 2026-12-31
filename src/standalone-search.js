@@ -66,8 +66,7 @@ function deferredPolicy(scope, global, project) {
     if (mode === 'all-resident' || [SEARCH, 'tool_search', 'run_code'].includes(name)) return false;
     const group = serverOf(name);
     const policy = get(project.tools, name) ?? get(global.tools, name) ?? (group && (
-      get(project.groups, group) ?? get(global.groups, group) ?? legacy.get(group)
-      ?? (group === 'knowledge' ? 'resident' : undefined)));
+      get(project.groups, group) ?? get(global.groups, group) ?? legacy.get(group)));
     return policy ? policy === 'deferred' : !!group && mode === 'recommended';
   };
 }

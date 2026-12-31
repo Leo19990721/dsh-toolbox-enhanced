@@ -142,40 +142,43 @@ test('the timeout adapter leaves unavailable upstream methods alone', async () =
   assert.deepEqual(Object.getOwnPropertyDescriptors(service), before);
 });
 
-test('local safety policy restricts both Playwright browsers identically and enforces leo-env and knowledge controls', async () => {
-  const { sourceAllowlists, toolDenial, needsSideEffectApproval, sideEffectApprovalReason } = await import(new URL('lib/local-policy.js', root));
-  assert.ok(Array.isArray(sourceAllowlists['leo-env']) && sourceAllowlists['leo-env'].length === 10);
-  assert.deepEqual(sourceAllowlists.knowledge, ['knowledge_search', 'knowledge_read', 'knowledge_related', 'knowledge_status']);
-  for (const browserTool of ['mcp__playwright__browser_snapshot', 'mcp__playwright-chrome__browser_snapshot']) {
-    assert.ok(toolDenial(browserTool, 'read-only'), `${browserTool} denied in read-only`);
-    assert.ok(toolDenial(browserTool, 'unknown-mode'), `${browserTool} fails closed on unknown mode`);
-    assert.equal(toolDenial(browserTool, 'workspace-write'), undefined, `${browserTool} not denied in workspace-write`);
-    assert.equal(needsSideEffectApproval(browserTool, {}, 'workspace-write'), true, `${browserTool} asks in workspace-write`);
-    assert.ok(sideEffectApprovalReason(browserTool, {}, 'workspace-write'));
-    assert.equal(toolDenial(browserTool, 'danger-full-access'), undefined);
-    assert.equal(needsSideEffectApproval(browserTool, {}, 'danger-full-access'), false);
-    assert.equal(sideEffectApprovalReason(browserTool, {}, 'danger-full-access'), undefined);
+test('browser restrictions apply even with custom rules; unrelated servers follow Host policy', async () => {
+  const { createPolicy } = await import(new URL('lib/local-policy.js', root));
+  for (const server of ['playwright', 'playwright-chrome']) {
+    const name = `mcp__${server}__browser_snapshot`;
+    for (const check of [createPolicy(), createPolicy({ [server]: { allow: ['browser_snapshot'] } })]) {
+      assert.equal(check(name, 'read-only').kind, 'deny');
+      assert.equal(check(name, 'unknown-mode').kind, 'deny');
+      assert.equal(check(name, 'workspace-write').kind, 'ask');
+      assert.equal(check(name, 'danger-full-access'), undefined);
+      assert.equal(check('mcp__knowledge__third_party_lookup', 'read-only'), undefined);
+    }
+    assert.equal(createPolicy({ [server]: { allow: [] } })(name, 'workspace-write').kind, 'deny');
   }
-  // leo-env: allowlist + privileged denied outside full-access + approval on mutating actions
-  assert.equal(toolDenial('mcp__leo-env__port_audit', 'read-only'), undefined);
-  assert.equal(needsSideEffectApproval('mcp__leo-env__port_audit', {}, 'danger-full-access'), false);
-  assert.ok(toolDenial('mcp__leo-env__pm2_control', 'read-only'));
-  assert.ok(toolDenial('mcp__leo-env__pm2_control', 'workspace-write'));
-  assert.ok(toolDenial('mcp__leo-env__url_ssh', 'workspace-write'));
-  assert.equal(toolDenial('mcp__leo-env__pm2_control', 'danger-full-access'), undefined);
-  assert.equal(needsSideEffectApproval('mcp__leo-env__pm2_control', { action: 'restart' }, 'danger-full-access'), true);
-  assert.ok(sideEffectApprovalReason('mcp__leo-env__pm2_control', { action: 'restart' }, 'danger-full-access'));
-  assert.equal(needsSideEffectApproval('mcp__leo-env__pm2_control', { action: 'list' }, 'danger-full-access'), false);
-  assert.equal(needsSideEffectApproval('mcp__leo-env__pm2_control', { action: 'jlist' }, 'danger-full-access'), false);
-  assert.ok(toolDenial('mcp__leo-env__unlisted_tool', 'danger-full-access'));
-  // knowledge: 4 read-only tools allowed, unlisted tools denied fail-closed
-  assert.equal(toolDenial('mcp__knowledge__knowledge_search', 'read-only'), undefined);
-  assert.equal(toolDenial('mcp__knowledge__knowledge_status', 'workspace-write'), undefined);
-  assert.ok(toolDenial('mcp__knowledge__future_tool', 'workspace-write'));
-  assert.ok(toolDenial('mcp__knowledge__future_tool', 'danger-full-access'));
-  // unrelated MCP servers remain untouched
-  assert.equal(toolDenial('mcp__custom__anything', 'read-only'), undefined);
-  assert.equal(needsSideEffectApproval('mcp__custom__anything', {}, 'workspace-write'), false);
+});
+
+test('opt-in source policies only tighten access and reject malformed rules', async () => {
+  const { createPolicy } = await import(new URL('lib/local-policy.js', root));
+  const { mcpPolicy } = JSON.parse(await readFile(new URL('examples/policy.json', root), 'utf8'));
+  const check = createPolicy(mcpPolicy);
+  const manage = 'mcp__example-service__manage';
+  const full = 'danger-full-access';
+  for (const mode of ['read-only', 'workspace-write', 'unknown-mode', full]) {
+    assert.equal(check('mcp__example-service__status', mode), undefined);
+    assert.equal(check('mcp__example-catalog__read', mode), undefined);
+    assert.equal(check('mcp__example-catalog__write', mode).kind, 'deny');
+    assert.equal(check('mcp__example-service__unlisted', mode).kind, 'deny');
+    assert.equal(check('mcp__example-service-other__manage', mode), undefined);
+    if (mode !== full) assert.equal(check(manage, mode, { action: 'list' }).kind, 'deny');
+  }
+  for (const action of ['list', 'inspect']) assert.equal(check(manage, full, { action }), undefined);
+  for (const args of [undefined, null, {}, { action: 'restart' }, { action: ['list'] }, Object.create({ action: 'list' })]) {
+    assert.equal(check(manage, full, args).kind, 'ask');
+  }
+  assert.equal(check('mcp__example-service__apply', full, { action: 'list' }).kind, 'ask');
+  for (const rule of [null, {}, { allow: 'manage' }, { allow: ['manage'], priviliged: {} }, { allow: ['manage'], privileged: { manage: 'list' } }]) {
+    assert.equal(createPolicy({ 'example-service': rule })(manage, full).kind, 'deny');
+  }
 });
 
 test('mcp-roundtrip rejects whole-container !!js expressions and non-round-trippable values while accepting safe env templates', async () => {

@@ -92,8 +92,27 @@ async function fixture(t, config) {
   return { ctx, start, step, plugin, calls, register, mount };
 }
 
-test('standalone Host: recommended defaults, discovery, session isolation, revocation and unload', async t => {
-  const { ctx, start, step, plugin, calls } = await fixture(t);
+test('standalone Host: a third-party knowledge server uses normal discovery and native restrictions', async t => {
+  const { start, step, register, calls } = await fixture(t);
+  const tool = 'mcp__knowledge__third_party_lookup';
+  register(tool);
+  const a = await start('third-party');
+  const first = await step(a);
+  assert.equal(first.names.includes(knowledge), false);
+  assert.equal(first.names.includes(tool), false);
+  assert.equal((await first.call(tool)).isError, true);
+  assert.deepEqual((await first.lookup({ query: `select:${tool}` })).entries.map(item => item.name), [tool]);
+  const next = await step(a);
+  assert.ok(next.names.includes(tool));
+  assert.equal((await next.call(tool)).isError, false);
+  const restore = a.ctx.tools.restrict({ deny: [tool] });
+  assert.equal((await next.call(tool)).isError, true);
+  assert.deepEqual(calls, [[a.id, tool]]);
+  restore();
+});
+
+test('standalone Host: explicit resident group, discovery, session isolation, revocation and unload', async t => {
+  const { ctx, start, step, plugin, calls } = await fixture(t, { toolLoading: { groups: { knowledge: 'resident' } } });
   assert.ok(ctx.tools.get(search), 'enhancement registers toolbox_search without the original Toolbox');
   const a = await start('standalone-a');
   const b = await start('standalone-b'); // Same workspace, independent Session.

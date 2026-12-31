@@ -1,0 +1,10 @@
+{
+  "mcpPolicy": {
+    "example-service": {
+      "allow": ["status", "manage", "apply"],
+      "privileged": { "manage": ["list", "inspect"], "apply": [] }
+    },
+    "example-catalog": { "allow": ["search", "read"] }
+  },
+  "toolLoading": { "groups": { "example-catalog": "resident" } }
+}

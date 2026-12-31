@@ -4,7 +4,7 @@ Originally adapted from 1.12.0, commit fc75df39fcb2df31e8a5f9d7d05158595aaab07a.
 Copyright (c) 2026 dsh-toolbox-ui contributors. MIT license retained in LICENSE.
 The community bundle remains the single implementation of management services,
 RPC, original components and update checking. This package decorates registered
-React output and retains native-shell.css and the existing local tool policy.
+React output and adds native styling and browser approval checks.
 The startup timeout adapter preserves existing startupTimeoutMs on export.
 Since 0.1.2 it rejects timeout-bearing edits before any write. Both supported
 upstream releases (1.12.0 and 1.12.1) read only insert rows, so writing native

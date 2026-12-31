@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { toolDenial, sideEffectApprovalReason } from './lib/local-policy.js';
+import { createPolicy } from './lib/local-policy.js';
 import { installStartupTimeout } from './src/startup-timeout.js';
 import { installToolSearchCompat } from './src/tool-search-compat.js';
 import { installLiteralSearch } from './src/session-literal.js';
@@ -9,14 +9,18 @@ export const inject = ['tools', 'sandboxPolicy'];
 export function apply(ctx, config) {
   ctx.inject(['loader', 'tools', 'sessions', 'sessionQuery'], installLiteralSearch);
   ctx.inject(['loader', 'tools', 'systemPrompt'], scope => installIndependentSearch(scope, config));
-  ctx.tools.guard(exec => toolDenial(exec.name, ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode, exec.arguments ?? {}));
+  const policy = createPolicy(config?.mcpPolicy);
+  const check = exec => policy(exec.name, ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode, exec.arguments);
+  ctx.tools.guard(exec => {
+    const decision = check(exec);
+    if (decision?.kind === 'deny') return decision.reason;
+  });
   ctx.on('tools/pre-execute', async (exec, next) => {
-    const mode = ctx.sandboxPolicy.resolve({ session: exec.agent?.session }).mode;
-    const denial = toolDenial(exec.name, mode, exec.arguments ?? {});
-    if (denial) return { kind: 'deny', reason: denial };
-    const reason = sideEffectApprovalReason(exec.name, exec.arguments ?? {}, mode);
-    if (reason) return { kind: 'ask', reason };
-    return next();
+    const decision = check(exec);
+    if (!decision) return next();
+    if (decision.kind === 'deny') return decision;
+    const native = await next();
+    return native.kind === 'allow' ? decision : native;
   });
   // Original bundle alone owns toolboxMcp/skillsManager and its update RPC.
   ctx.inject(['toolboxMcp', 'loader'], async scope => {

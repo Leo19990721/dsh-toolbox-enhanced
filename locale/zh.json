@@ -1,1 +1,1 @@
-{"meta":{"title":"Toolbox Enhanced","description":"独立按需加载工具，保留本机权限规则。社区工具箱可用时使用其管理界面、检索和设置，提供原生样式及启动超时导出。带 startupTimeoutMs 的连接请用 DSH 原生配置编辑。"}}
+{"meta":{"title":"Toolbox Enhanced","description":"按需加载工具，遵循 DSH 权限设置。社区工具箱可用时使用其管理界面、检索和设置，提供原生样式及启动超时导出。带 startupTimeoutMs 的连接请用 DSH 原生配置编辑。"}}

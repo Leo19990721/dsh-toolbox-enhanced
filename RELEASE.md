@@ -1,3 +1,8 @@
+# Toolbox Enhanced 0.1.17
+
+- 移除按特定服务名预设的工具清单和常驻设置。浏览器限制保持生效，额外审批不得替代宿主的拒绝决定。
+- 发布前检查：依赖旧版内置限制的实例需先在各自配置中迁移并验证，未完成前保持旧版。见 [通用配置示例](examples/policy.json)，仅合并需要的字段，不将实际规则写入发行包。
+
 # Toolbox Enhanced 0.1.16
 
 - 在原版已提供原生工具发现时，沿用原版的检索、权限与加载策略。热启前已存在的会话也按该策略收窄声明；没有待加载工具时撤回检索入口。原版卸载后已有会话继续使用独立检索。
@@ -26,7 +31,7 @@
 
 # Toolbox Enhanced 0.1.9
 
-- 修复 `lib/local-policy.js` 权限漏覆盖：为 `playwright-chrome` 补齐与 `playwright` 完全一致的权限限制（只读及未知非可写模式禁止、工作区读写弹窗审批、完全权限放行）；恢复 `leo-env` 10 项工具白名单、非完全权限拦截及副作用审批（保留 `pm2_control` `list`/`jlist` 只读豁免），恢复 `knowledge` 4 项只读工具白名单，防止未登记工具被额外放权。
+- 为 `playwright-chrome` 补齐与 `playwright` 一致的权限限制；恢复特定服务的工具清单和副作用审批。
 - 按「无损往返或安全阻止」原则收紧插件范围内 MCP 配置往返：
   - 全局层 `exportGlobalJson`、`previewImport`、`importJson`、`add` 支持 `startupTimeoutMs` 单次原子往返；强制复用实装 `@deepseek-ai/dsh-atomic-write` 与（当存在 `profileContext` 时的）`@deepseek-ai/dsh-app-boot`，缺少 `cordis.patch.yml`、原子写锁或组合 API 时在写入前明确拒绝，不降级裸写、不回退丢字段，热应用失败时原子回滚。
   - 项目层先校验已注册工作区再读取配置；只读 `exportWorkspaceJson` 无损保留 `startupTimeoutMs`，运行时通过 Cordis `internal/config` 扩展点补回原版 `toMcpClientConfig` 丢弃的 `startupTimeoutMs`。凡涉及 `startupTimeoutMs` 的项目写操作（含已有文件含 `startupTimeoutMs`）均在写入前明确拒绝（`TOOLBOX_WORKSPACE_STARTUP_TIMEOUT_UNSUPPORTED`）且不改原件，避免不安全的二次补写；不含 `startupTimeoutMs` 的普通项目操作继续走原版路径。
@@ -37,12 +42,12 @@
 
 # Toolbox Enhanced 0.1.8
 
-- 移除 `lib/local-policy.js` 中遗留的个人旧环境 `leo-env` 硬编码规则，保持策略完全通用（仅保留 Playwright 在只读模式下禁止、工作区读写下弹窗审批）。
+- 移除旧环境的硬编码规则，保留 Playwright 只读限制和工作区读写审批。
 
 # Toolbox Enhanced 0.1.7
 
 - 「工作区读写（`workspace-write`）」模式下允许使用 Playwright 浏览器 MCP（通过 DSH 原生审批弹窗确认），不再硬拦截；只读模式继续禁止浏览器 MCP。
-- 移除对 `knowledge` MCP 工具名的硬编码白名单，避免未来新增知识库工具被误拦。
+- 移除特定 MCP 工具名的硬编码白名单，避免新增工具被误拦。
 - 工具箱弹窗左上角标题与无障碍标签统一跟随本地化文案（中文「工具箱」/ 英文 `Toolbox`），与侧边栏保持一致。
 
 # Toolbox Enhanced 0.1.6

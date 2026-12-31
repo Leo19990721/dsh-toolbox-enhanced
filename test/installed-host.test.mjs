@@ -147,7 +147,8 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
       }
       return mod;
     };
-    const companion = await mount(enhanced);
+    const policyFixture = JSON.parse(await readFile(new URL('../examples/policy.json', import.meta.url), 'utf8'));
+    const companion = await mount(enhanced, policyFixture);
     await Promise.all([...ctx.registry.values()].flatMap(registration => [...registration.fibers].map(fiber => fiber.await())));
     loader.import = load;
     assert.equal(ctx.get('toolboxMcp')[Symbol.for('cordis.original')], service, 'one original service owner');
@@ -436,22 +437,26 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
     );
     assert.equal(await readFile(patch, 'utf8'), unsafeArgsPatch, 'unsafe importJson leaves patch untouched');
 
-    // 7. Permission policy in real Host: leo-env, knowledge, playwright, and playwright-chrome.
-    const decision = (name, args, mode) => {
+    // 7. Explicit restrictions never turn a downstream denial into an approval.
+    const decision = (name, args, mode, native = { kind: 'allow' }) => {
       const originalResolve = ctx.sandboxPolicy.resolve.bind(ctx.sandboxPolicy);
       if (mode) ctx.sandboxPolicy.resolve = () => ({ mode, workspaceRoot: work });
-      return ctx.waterfall(scopeTarget(ctx.tools, undefined), 'tools/pre-execute', { name, arguments: args }, async () => ({ kind: 'allow' }))
+      return ctx.waterfall(scopeTarget(ctx.tools, undefined), 'tools/pre-execute', { name, arguments: args }, async () => native)
         .finally(() => { ctx.sandboxPolicy.resolve = originalResolve; });
     };
-    assert.equal((await decision('mcp__leo-env__pm2_control', { action: 'restart' })).kind, 'ask');
-    assert.equal((await decision('mcp__leo-env__pm2_control', { action: 'list' })).kind, 'allow');
-    assert.equal((await decision('mcp__leo-env__pm2_control', { action: 'list' }, 'workspace-write')).kind, 'deny');
-    assert.ok(ctx.tools.checkGuards({ name: 'mcp__leo-env__fixture-unlisted', arguments: {} }));
-    assert.equal(ctx.tools.checkGuards({ name: 'mcp__knowledge__knowledge_search', arguments: {} }), undefined);
-    assert.ok(ctx.tools.checkGuards({ name: 'mcp__knowledge__fixture-unlisted', arguments: {} }));
+    const manage = 'mcp__example-service__manage';
+    const nativeDeny = { kind: 'deny', reason: 'fixture denial' };
+    assert.equal((await decision(manage, { action: 'restart' })).kind, 'ask');
+    assert.equal(await decision(manage, { action: 'restart' }, 'danger-full-access', nativeDeny), nativeDeny);
+    assert.equal((await decision(manage, { action: 'list' })).kind, 'allow');
+    assert.equal((await decision(manage, { action: 'list' }, 'workspace-write')).kind, 'deny');
+    assert.ok(ctx.tools.checkGuards({ name: 'mcp__example-service__fixture-unlisted', arguments: {} }));
+    assert.ok(ctx.tools.checkGuards({ name: 'mcp__example-catalog__fixture-unlisted', arguments: {} }));
+    assert.equal(ctx.tools.checkGuards({ name: 'mcp__knowledge__fixture-unlisted', arguments: {} }), undefined);
     for (const browserTool of ['mcp__playwright__browser_snapshot', 'mcp__playwright-chrome__browser_snapshot']) {
       assert.equal((await decision(browserTool, {}, 'read-only')).kind, 'deny', `${browserTool} denied in read-only`);
       assert.equal((await decision(browserTool, {}, 'workspace-write')).kind, 'ask', `${browserTool} asks in workspace-write`);
+      assert.equal(await decision(browserTool, {}, 'workspace-write', nativeDeny), nativeDeny);
       assert.equal((await decision(browserTool, {}, 'danger-full-access')).kind, 'allow', `${browserTool} allowed in danger-full-access`);
     }
 
@@ -467,10 +472,10 @@ test(`installed Host runs original toolbox ${upstream.version} and the companion
     assert.equal(service.importJson, originalImportJson, 'unload restores exact original importJson');
     assert.equal(service.previewImport, originalPreviewImport, 'unload restores exact original previewImport');
     assert.equal(service.updateHint, originalUpdateHint);
-    assert.equal((await decision('mcp__leo-env__pm2_control', { action: 'restart' })).kind, 'allow');
+    assert.equal((await decision(manage, { action: 'restart' })).kind, 'allow');
     assert.equal((await decision('mcp__playwright-chrome__browser_snapshot', {}, 'read-only')).kind, 'allow');
-    assert.equal(ctx.tools.checkGuards({ name: 'mcp__leo-env__fixture-unlisted', arguments: {} }), undefined);
-    assert.equal(ctx.tools.checkGuards({ name: 'mcp__knowledge__fixture-unlisted', arguments: {} }), undefined);
+    assert.equal(ctx.tools.checkGuards({ name: 'mcp__example-service__fixture-unlisted', arguments: {} }), undefined);
+    assert.equal(ctx.tools.checkGuards({ name: 'mcp__example-catalog__fixture-unlisted', arguments: {} }), undefined);
     await originalFiber.dispose();
     assert.equal(ctx.tools.get(projectName, agentB), undefined, 'unloading the original retracts its own projections');
   } finally {
